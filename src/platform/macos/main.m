@@ -101,7 +101,9 @@ static desktop_app_t *active = &primary;
     NSMenuItem *theme=[NSMenuItem new];[views addItem:theme];theme.title=[self tr:"Theme" ru:"Тема"];NSMenu *themes=[[NSMenu alloc]initWithTitle:theme.title];theme.submenu=themes;
     NSArray *themeNames=@[[self tr:"System" ru:"Системная"],[self tr:"Light" ru:"Светлая"],[self tr:"Dark" ru:"Тёмная"]];
     for(NSUInteger i=0;i<3;++i){NSMenuItem *item=[themes addItemWithTitle:themeNames[i] action:@selector(theme:) keyEquivalent:@""];item.target=self;item.tag=(NSInteger)i;item.state=primary.theme==i ? NSControlStateValueOn:NSControlStateValueOff;}
-    NSMenuItem *language=[NSMenuItem new];[views addItem:language];NSMenu *languages=[[NSMenu alloc]initWithTitle:[self tr:"Language" ru:"Язык"]];language.submenu=languages;
+    NSString *languageTitle=[self tr:"Language" ru:"Язык"];
+    NSMenuItem *language=[views addItemWithTitle:languageTitle action:nil keyEquivalent:@""];
+    NSMenu *languages=[[NSMenu alloc]initWithTitle:languageTitle];language.submenu=languages;
     NSArray *names=@[[self tr:"System language" ru:"Язык системы"],@"English",@"Русский"];
     for(NSUInteger i=0;i<3;++i){NSMenuItem *item=[languages addItemWithTitle:names[i] action:@selector(language:) keyEquivalent:@""];item.tag=(NSInteger)i;item.target=self;item.state=app.language==i ? NSControlStateValueOn : NSControlStateValueOff;}
     [self addPreferenceItems:views];
