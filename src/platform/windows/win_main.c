@@ -15,6 +15,10 @@
 #include "../../resources/resource.h"
 #include <commctrl.h>
 #include <shellapi.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+#include "win_resolver.h"
 #include <stdio.h>
 #include <time.h>
 #include <stdlib.h>
@@ -59,8 +63,40 @@
 #define ID_THEME_SYSTEM 160
 #define ID_THEME_LIGHT 161
 #define ID_THEME_DARK 162
+#define ID_MAC_FORMAT_FIRST 163
+#define ID_HIDE_TO_TRAY 166
+#define ID_MINIMIZE_TO_TRAY 167
+#define ID_TRAY_OPEN 168
+#define ID_MANUAL_RANGE 169
+#define ID_DEFAULT_PORTS 170
+#define ID_RESET_PORTS 171
+#define ID_AUTOSIZE_COLUMNS 172
+#define ID_OPTION_FIRST 173
+#define ID_TRAY_MONITOR 179
+#define WM_TRAY_ICON (WM_APP + 20)
+#define TRAY_ICON_ID 1
 #define HOST_CAPACITY 65536
 #define LOG_CAPACITY 10000
+#define MANUAL_LIMIT 8
+#define MANUAL_TREE_FIRST 20000
+#define MANUAL_LOG_CAPACITY 1024
+typedef struct {
+    monitor_t model;
+    lan_host_t *hosts;
+    size_t host_count;
+    details_store_t details;
+    uint32_t trace_target, trace_interface;
+    ping_sample_t trace[30];
+    size_t trace_count;
+    wchar_t label[320];
+    win_interface_t adapter;
+    ipv4_range_t range;
+    bool single;
+    HTREEITEM item;
+} scan_area_t;
+static lan_host_t primary_hosts[HOST_CAPACITY];
+static monitor_event_t primary_log[LOG_CAPACITY];
+typedef enum { MAC_COLONS, MAC_HYPHENS, MAC_COMPACT, MAC_FORMAT_COUNT } mac_format_t;
 typedef struct {
     HWND window, toolbar, tree, list, tabs, detail, status, summary, progress, filter, log_view, statistics_view;
     HFONT font;
@@ -72,21 +108,31 @@ typedef struct {
     UINT dpi;
     bool russian, smoke, smoke_close_scan, smoke_close_tools, smoke_dpi, preview, closing, scanning;
     bool system_language;
+    mac_format_t mac_format;
+    bool minimize_to_tray, in_tray;
+    bool sound_new, sound_offline, startup_scan, show_offline, show_history, topmost;
+    bool startup_scan_pending;
+    UINT taskbar_created;
     LONG generation;
     ULONGLONG started;
     ULONGLONG elapsed;
-    lan_host_t hosts[HOST_CAPACITY];
-    size_t host_count;
+    scan_area_t primary, *area, *scan_area, *export_area;
+    scan_area_t *manual[MANUAL_LIMIT];
+    size_t manual_count;
+    HTREEITEM manual_root;
     wchar_t ini[MAX_PATH];
     bool persistent,history_dirty,history_loading,history_pending,history_blocked;
-    char history_path[4096];history_store_t *history_job;ULONGLONG history_due;
+    char history_path[4096], history_job_path[4096];
+    history_store_t *history_job;
+    ULONGLONG history_due;
     wchar_t filter_text[128];
     vendor_table_t vendors;
-    monitor_t model;
-    monitor_event_t log[LOG_CAPACITY];
     uint64_t displayed_log_sequence;
     bool monitoring, has_monitor_range, round_healthy, dialog_open;
     unsigned monitor_interval;
+    wchar_t default_ports_text[2048];
+    uint16_t default_ports[4096];
+    size_t default_port_count;
     ipv4_range_t monitor_range;
     ULONGLONG next_monitor;
     profile_t profile;
@@ -96,19 +142,34 @@ typedef struct {
     size_t saved_count;
     HTREEITEM interface_items[MAX_INTERFACES], profile_root;
     win_export_job_t *export_job;
-    details_store_t details;
     win_tools_job_t *tools_job;
-    uint32_t session, tools_session, trace_target, trace_interface;
+    uint32_t session, tools_session;
     bool tools_trace;
-    ping_sample_t trace[30]; size_t trace_count;
+    history_store_t *manual_save_job;
 } app_t;
 static app_t app;
+static const int toolbar_ids[] = {ID_SCAN,ID_STOP,ID_REFRESH,ID_SINGLE,ID_MONITOR,ID_EXPORT_MENU,ID_HIDE_TO_TRAY};
+static const struct { const wchar_t *key, *en, *ru; bool *value, initial; } preferences[] = {
+    {L"SoundNew",L"Sound for new devices",L"Звук при обнаружении устройства",&app.sound_new,false},
+    {L"SoundOffline",L"Sound for offline devices",L"Звук при отключении устройства",&app.sound_offline,false},
+    {L"StartupScan",L"Scan saved profile at launch",L"Сканировать сохранённый профиль при запуске",&app.startup_scan,false},
+    {L"ShowOffline",L"Show offline devices",L"Показывать устройства не в сети",&app.show_offline,true},
+    {L"ShowHistory",L"Show results from history",L"Показывать узлы из истории",&app.show_history,true},
+    {L"AlwaysOnTop",L"Always on top",L"Поверх других окон",&app.topmost,false},
+};
 static void load_profile_path(const wchar_t *path);
 static void save_settings(void);
 static void history_tick(void);
 static bool history_close_ready(void);
 static void history_save(void);
 static void history_attach(void);
+static void repeat_manual(void);
+static void select_area(scan_area_t *area);
+static void populate_manual(void);
+static const win_interface_t *active_interface(void) {
+    if (app.area != &app.primary) return &app.area->adapter;
+    return app.selected >= 0 ? &app.interfaces[app.selected] : NULL;
+}
 static bool language_is_russian(const wchar_t *preference, LANGID system) {
     if (!wcscmp(preference,L"ru")) return true;
     if (!wcscmp(preference,L"en")) return false;
@@ -173,6 +234,12 @@ static void layout(void) {
 }
 static void update_summary(void) {
     wchar_t text[768], ip[32], gw[32];
+    if (app.area != &app.primary) {
+        ip_text(app.area->adapter.ip,ip,32);
+        swprintf_s(text,768,L"%ls  |  %ls  |  %ls: %ls (%ls)",tr(L"Manual scan",L"Ручное сканирование"),app.area->label,tr(L"Interface",L"Интерфейс"),app.area->adapter.name,ip);
+        SetWindowTextW(app.summary,text);
+        return;
+    }
     if (app.selected < 0) swprintf_s(text, 768, L"%ls", tr(L"Select a network interface to begin.",L"Выберите сетевой интерфейс для сканирования."));
     else {
         win_interface_t *v = &app.interfaces[app.selected];
@@ -184,7 +251,7 @@ static void update_summary(void) {
 }
 static void update_status(void) {
     unsigned online = 0, offline = 0, fresh = 0;
-    for (size_t i = 0; i < app.host_count; ++i) { if (app.hosts[i].online && !app.hosts[i].historical) ++online; else if (app.hosts[i].first_seen && !app.hosts[i].historical) ++offline; if (app.hosts[i].new_device) ++fresh; }
+    for (size_t i = 0; i < app.area->host_count; ++i) { if (app.area->hosts[i].online && !app.area->hosts[i].historical) ++online; else if (app.area->hosts[i].first_seen && !app.area->hosts[i].historical) ++offline; if (app.area->hosts[i].new_device) ++fresh; }
     wchar_t text[256];
     double elapsed = app.scanning ? (double)(GetTickCount64() - app.started)/1000 : (double)app.elapsed/1000;
     swprintf_s(text, 256, L"%ls  |  %ls: %u  |  %ls: %u  |  %ls: %u  |  %ld/%u  |  %.1f s",
@@ -193,12 +260,13 @@ static void update_status(void) {
     SendMessageW(app.status, SB_SETTEXTW, 0, (LPARAM)text);
     SendMessageW(app.progress, PBM_SETRANGE32, 0, app.generation && app.backend.total ? app.backend.total : 1);
     SendMessageW(app.progress, PBM_SETPOS, app.generation ? app.backend.completed : 0, 0);
-    SendMessageW(app.toolbar, TB_ENABLEBUTTON, ID_SCAN, MAKELONG(!app.scanning && !app.tools_job && !app.history_loading && !app.history_pending && app.selected >= 0 && !app.closing,0));
+    SendMessageW(app.toolbar, TB_ENABLEBUTTON, ID_SCAN, MAKELONG(!app.scanning && !app.tools_job && !app.history_loading && !app.history_pending && active_interface() && !app.closing,0));
     SendMessageW(app.toolbar, TB_ENABLEBUTTON, ID_STOP, MAKELONG((app.scanning && !app.backend.cancel) || app.monitoring || app.tools_job,0));
     SendMessageW(app.toolbar, TB_ENABLEBUTTON, ID_REFRESH, MAKELONG(!app.scanning && !app.closing && !app.monitoring,0));
-    SendMessageW(app.toolbar, TB_ENABLEBUTTON, ID_SINGLE, MAKELONG(!app.scanning && app.selected >= 0 && !app.closing,0));
+    SendMessageW(app.toolbar, TB_ENABLEBUTTON, ID_SINGLE, MAKELONG(!app.scanning && !app.monitoring && app.interface_count && !app.closing,0));
     SendMessageW(app.toolbar, TB_ENABLEBUTTON, ID_EXPORT_MENU, MAKELONG(!app.export_job && !app.closing,0));
-    SendMessageW(app.toolbar, TB_ENABLEBUTTON, ID_MONITOR, MAKELONG(app.selected >= 0 && !app.closing,0));
+    SendMessageW(app.toolbar, TB_ENABLEBUTTON, ID_HIDE_TO_TRAY, MAKELONG(!app.closing,0));
+    SendMessageW(app.toolbar, TB_ENABLEBUTTON, ID_MONITOR, MAKELONG(app.area == &app.primary && app.selected >= 0 && !app.closing,0));
     SendMessageW(app.toolbar, TB_CHECKBUTTON, ID_MONITOR, MAKELONG(app.monitoring,0));
     CheckMenuItem(GetMenu(app.window),ID_MONITOR,MF_BYCOMMAND | (app.monitoring ? MF_CHECKED : MF_UNCHECKED));
     if (app.monitoring && app.selected >= 0) {
@@ -209,13 +277,30 @@ static void update_status(void) {
     }
     EnableWindow(app.tree,!app.closing);
 }
+static void display_mac(wchar_t *text) {
+    if (app.mac_format == MAC_COLONS || wcslen(text) != 17) return;
+    for (size_t i = 0; i < 17; ++i) {
+        if (i % 3 == 2 ? text[i] != L':' : !iswxdigit(text[i])) return;
+    }
+    size_t output = 0;
+    for (size_t i = 0; i < 17; ++i) {
+        if (text[i] != L':') text[output++] = text[i];
+        else if (app.mac_format == MAC_HYPHENS) text[output++] = L'-';
+    }
+    text[output] = 0;
+}
 static void row_text(const lan_host_t *h, int col, wchar_t *s, size_t cap) {
     s[0] = 0;
     switch (col) {
     case 0: swprintf_s(s,cap,L"%ls", h->historical ? tr(L"HISTORY",L"ИСТОРИЯ") : !h->first_seen ? tr(L"UNKNOWN",L"НЕИЗВЕСТНО") : !h->online ? tr(L"OFFLINE",L"НЕ В СЕТИ") : h->new_device ? tr(L"NEW",L"НОВОЕ") : h->changed ? tr(L"CHANGED",L"ИЗМЕНЕНО") : tr(L"ONLINE",L"В СЕТИ")); break;
     case 1: ip_text(ipv4_value(&h->address),s,cap); break;
     case 2: if (h->hostname[0]) utf8_text(h->hostname,s,(int)cap); else swprintf_s(s,cap,L"%ls",tr(L"<unknown>",L"<неизвестно>")); break;
-    case 3: if (h->has_mac) swprintf_s(s,cap,L"%02X:%02X:%02X:%02X:%02X:%02X",h->mac[0],h->mac[1],h->mac[2],h->mac[3],h->mac[4],h->mac[5]); break;
+    case 3:
+        if (h->has_mac) {
+            swprintf_s(s,cap,L"%02X:%02X:%02X:%02X:%02X:%02X",h->mac[0],h->mac[1],h->mac[2],h->mac[3],h->mac[4],h->mac[5]);
+            display_mac(s);
+        }
+        break;
     case 4: {
         const char *vendor = h->has_mac ? vendor_lookup(&app.vendors,h->mac) : NULL;
         if (vendor) utf8_text(vendor,s,(int)cap);
@@ -236,7 +321,7 @@ static void row_text(const lan_host_t *h, int col, wchar_t *s, size_t cap) {
             size_t n = wcslen(entry); if (used+n+1 >= cap) break;
             memcpy(s+used,entry,(n+1)*sizeof(wchar_t)); used += n;
         }
-        if (!used) swprintf_s(s,cap,L"%ls",h->ports_checked ? tr(L"None detected",L"Не обнаружены") : L"—");
+        if (!used) swprintf_s(s,cap,L"%ls",h->ports_checked ? tr(L"No open ports in checked list",L"Среди проверенных портов открытых нет") : L"—");
         break;
     }
     case 6: if (h->has_latency) swprintf_s(s,cap,L"%u ms",h->latency_ms); break;
@@ -249,6 +334,8 @@ static int row_for(size_t index) {
     return ListView_FindItem(app.list, -1, &find);
 }
 static bool matches_filter(const lan_host_t *host) {
+    if (host->historical && !app.show_history) return false;
+    if (!host->historical && host->first_seen && !host->online && !app.show_offline) return false;
     if (!app.filter_text[0]) return true;
     for (int col = 0; col < 8; ++col) {
         wchar_t text[1024]; row_text(host,col,text,1024);
@@ -259,12 +346,12 @@ static bool matches_filter(const lan_host_t *host) {
 }
 static void update_row(size_t index) {
     int row = row_for(index);
-    if (!matches_filter(&app.hosts[index])) { if (row >= 0) ListView_DeleteItem(app.list,row); return; }
+    if (!matches_filter(&app.area->hosts[index])) { if (row >= 0) ListView_DeleteItem(app.list,row); return; }
     LVITEMW item = {0}; item.mask = LVIF_TEXT | LVIF_PARAM | LVIF_IMAGE; item.iItem = row < 0 ? ListView_GetItemCount(app.list) : row;
-    item.lParam = (LPARAM)index; item.iImage = app.hosts[index].online && !app.hosts[index].historical ? 0 : 1;
-    wchar_t text[512]; row_text(&app.hosts[index],0,text,512); item.pszText = text;
+    item.lParam = (LPARAM)index; item.iImage = app.area->hosts[index].online && !app.area->hosts[index].historical ? 0 : 1;
+    wchar_t text[512]; row_text(&app.area->hosts[index],0,text,512); item.pszText = text;
     if (row < 0) row = ListView_InsertItem(app.list,&item); else ListView_SetItem(app.list,&item);
-    for (int c = 1; c < 10; ++c) { row_text(&app.hosts[index],c,text,512); ListView_SetItemText(app.list,row,c,text); }
+    for (int c = 1; c < 10; ++c) { row_text(&app.area->hosts[index],c,text,512); ListView_SetItemText(app.list,row,c,text); }
 }
 static size_t selected_host(void) {
     int row = ListView_GetNextItem(app.list,-1,LVNI_SELECTED);
@@ -280,15 +367,19 @@ static const wchar_t *event_name(monitor_event_type_t type) {
 }
 static void event_detail(const monitor_event_t *event, wchar_t *text, size_t capacity) {
     wchar_t previous[256], current[256]; utf8_text(event->previous,previous,256); utf8_text(event->current,current,256);
+    if (event->type == MON_MAC_CHANGED || event->type == MON_NEW_HOST) {
+        display_mac(previous);
+        display_mac(current);
+    }
     if (previous[0]) swprintf_s(text,capacity,L"%ls → %ls",previous,current);
     else swprintf_s(text,capacity,L"%ls",current);
 }
 static void sync_log(bool rebuild) {
-    const monitor_event_t *oldest = monitor_log_at(&app.model,0);
+    const monitor_event_t *oldest = monitor_log_at(&app.area->model,0);
     if (rebuild || (oldest && app.displayed_log_sequence+1 < oldest->sequence)) { ListView_DeleteAllItems(app.log_view); app.displayed_log_sequence = 0; }
     SendMessageW(app.log_view,WM_SETREDRAW,FALSE,0);
-    for (size_t i = 0; i < app.model.log_count; ++i) {
-        const monitor_event_t *event = monitor_log_at(&app.model,i);
+    for (size_t i = 0; i < app.area->model.log_count; ++i) {
+        const monitor_event_t *event = monitor_log_at(&app.area->model,i);
         if (event->sequence <= app.displayed_log_sequence) continue;
         if (ListView_GetItemCount(app.log_view) >= LOG_CAPACITY) ListView_DeleteItem(app.log_view,0);
         wchar_t when[64], ip[32] = L"", details[768]; timestamp(event->timestamp,when,64);
@@ -308,13 +399,13 @@ static void show_detail(void) {
     if (tab == 4) { sync_log(false); return; }
     size_t index = selected_host();
     if (index == SIZE_MAX) { SetWindowTextW(app.detail,tr(L"Select a host to view details. Double-click a row or press Enter.",L"Выберите узел для просмотра. Двойной щелчок по строке или Enter.")); return; }
-    lan_host_t *h = &app.hosts[index];
+    lan_host_t *h = &app.area->hosts[index];
     wchar_t text[4096], ip[32], name[256], mac[48], first[64], last[64];
     row_text(h,1,ip,32); row_text(h,2,name,256); row_text(h,3,mac,48); timestamp(h->first_seen,first,64); timestamp(h->last_seen,last,64);
     if (tab == 3) {
         text[0] = 0;
-        for (size_t i = app.model.log_count; i > 0; --i) {
-            const monitor_event_t *event = monitor_log_at(&app.model,i-1); if (event->host_index != index) continue;
+        for (size_t i = app.area->model.log_count; i > 0; --i) {
+            const monitor_event_t *event = monitor_log_at(&app.area->model,i-1); if (event->host_index != index) continue;
             wchar_t when[64], details[768], line[1024]; timestamp(event->timestamp,when,64); event_detail(event,details,768);
             swprintf_s(line,1024,L"%ls  %ls  %ls\r\n",when,event_name(event->type),details);
             if (wcslen(text)+wcslen(line)+1 >= 4096) break;
@@ -323,8 +414,8 @@ static void show_detail(void) {
         if (!text[0]) swprintf_s(text,4096,L"%ls",tr(L"No events for this host in the current session.",L"Для узла нет событий в текущей сессии."));
     } else if (tab == 2) {
         swprintf_s(text,4096,L"Ping: %ls\r\n",ip); unsigned displayed = 0;
-        for (size_t i = app.details.ping_count; i && displayed < 60; --i) {
-            const ping_sample_t *sample = details_ping_at(&app.details,i-1); if (sample->ip != ipv4_value(&h->address) || sample->interface_index != h->interface_index) continue;
+        for (size_t i = app.area->details.ping_count; i && displayed < 60; --i) {
+            const ping_sample_t *sample = details_ping_at(&app.area->details,i-1); if (sample->ip != ipv4_value(&h->address) || sample->interface_index != h->interface_index) continue;
             wchar_t when[64], line[160]; timestamp(sample->timestamp,when,64);
             if (sample->received && !sample->status) swprintf_s(line,160,L"%ls  %u ms\r\n",when,sample->latency_ms);
             else swprintf_s(line,160,L"%ls  %ls (%u)\r\n",when,tr(L"No echo reply",L"Нет ответа Echo"),sample->status);
@@ -333,15 +424,15 @@ static void show_detail(void) {
         if (!displayed) wcscat_s(text,4096,tr(L"No ping samples. Use Ping from the context menu.",L"Истории ping нет. Выберите Ping в контекстном меню."));
     } else if (tab == 6) {
         swprintf_s(text,4096,L"%ls: %ls\r\n",tr(L"Trace",L"Трассировка"),ip);
-        if (app.trace_target == ipv4_value(&h->address) && app.trace_interface == h->interface_index) {
-            for (size_t i = 0; i < app.trace_count; ++i) { wchar_t hop_ip[32], line[160]; ping_sample_t *sample = &app.trace[i];
+        if (app.area->trace_target == ipv4_value(&h->address) && app.area->trace_interface == h->interface_index) {
+            for (size_t i = 0; i < app.area->trace_count; ++i) { wchar_t hop_ip[32], line[160]; ping_sample_t *sample = &app.area->trace[i];
                 if (sample->received) { ip_text(sample->reply_ip,hop_ip,32); swprintf_s(line,160,L"%u  %ls  %u ms  (%u)\r\n",sample->hop,hop_ip,sample->latency_ms,sample->status); }
                 else swprintf_s(line,160,L"%u  *  (%u)\r\n",sample->hop,sample->status);
                 wcscat_s(text,4096,line);
             }
         }
-        if (app.tools_job && app.tools_trace && app.trace_target == ipv4_value(&h->address) && app.trace_interface == h->interface_index) wcscat_s(text,4096,tr(L"Tracing… Stop cancels.",L"Трассировка… Стоп отменяет."));
-        else if (!app.trace_count || app.trace_target != ipv4_value(&h->address) || app.trace_interface != h->interface_index) wcscat_s(text,4096,tr(L"Use Traceroute from the context menu.",L"Выберите Трассировку в контекстном меню."));
+        if (app.tools_job && app.tools_trace && app.area->trace_target == ipv4_value(&h->address) && app.area->trace_interface == h->interface_index) wcscat_s(text,4096,tr(L"Tracing… Stop cancels.",L"Трассировка… Стоп отменяет."));
+        else if (!app.area->trace_count || app.area->trace_target != ipv4_value(&h->address) || app.area->trace_interface != h->interface_index) wcscat_s(text,4096,tr(L"Use Traceroute from the context menu.",L"Выберите Трассировку в контекстном меню."));
     } else if (TabCtrl_GetCurSel(app.tabs) == 1) {
         swprintf_s(text,4096,L"%ls: %ls\r\n%ls\r\n",tr(L"Host",L"Узел"),ip,tr(L"Detected open TCP ports (service names are port-based hints):",L"Обнаруженные открытые TCP-порты (названия сервисов — подсказки по номеру порта):"));
         for (unsigned i = 0; i < h->port_count; ++i) {
@@ -355,17 +446,17 @@ static void show_detail(void) {
         wchar_t vendor[512],device[256],status[64]; row_text(h,4,vendor,512); row_text(h,5,device,256); row_text(h,0,status,64);
         swprintf_s(text,4096,L"IP: %ls    %ls: %ls\r\nMAC: %ls    %ls: %ls\r\n%ls: %ls\r\n%ls: %ls    %ls: %ls\r\n%ls: %ls    %ls: %ls",
         ip,tr(L"Host name",L"Имя узла"),name,mac,tr(L"Status",L"Статус"),status,
-        tr(L"Interface",L"Интерфейс"), app.selected >= 0 ? app.interfaces[app.selected].name : L"—",
+        tr(L"Interface",L"Интерфейс"), active_interface() ? active_interface()->name : L"—",
         tr(L"First seen",L"Первое обнаружение"),first,tr(L"Last seen",L"Последний ответ"),last,
         tr(L"Vendor",L"Производитель"),vendor,tr(L"Device / OS",L"Устройство / ОС"),device);
-        wchar_t notes[512]; utf8_text(details_note(&app.details,ipv4_value(&h->address),h->interface_index),notes,512);
+        wchar_t notes[512]; utf8_text(details_note(&app.area->details,ipv4_value(&h->address),h->interface_index),notes,512);
         wcscat_s(text,4096,tr(L"\r\nNotes (session): ",L"\r\nЗаметки (сессия): ")); wcscat_s(text,4096,notes);
     }
     SetWindowTextW(app.detail,text);
 }
 static int CALLBACK compare_rows(LPARAM a, LPARAM b, LPARAM unused) {
     (void)unused;
-    lan_host_t *x = &app.hosts[a], *y = &app.hosts[b]; int result;
+    lan_host_t *x = &app.area->hosts[a], *y = &app.area->hosts[b]; int result;
     if (app.sort_column == 1) { uint32_t p = ipv4_value(&x->address), q = ipv4_value(&y->address); result = (p > q) - (p < q); }
     else if (app.sort_column == 6) result = (x->latency_ms > y->latency_ms) - (x->latency_ms < y->latency_ms);
     else { wchar_t p[512], q[512]; row_text(x,app.sort_column,p,512); row_text(y,app.sort_column,q,512); result = _wcsicmp(p,q); }
@@ -373,6 +464,7 @@ static int CALLBACK compare_rows(LPARAM a, LPARAM b, LPARAM unused) {
 }
 static void create_menu(void) {
     HMENU old = GetMenu(app.window), menu = CreateMenu(), file = CreatePopupMenu(), scan = CreatePopupMenu(), view = CreatePopupMenu(), language = CreatePopupMenu(), help = CreatePopupMenu(), interval = CreatePopupMenu(), exports = CreatePopupMenu();
+    HMENU settings = CreatePopupMenu();
     AppendMenuW(file,MF_STRING,ID_PROFILE_NEW,tr(L"New &profile",L"&Новый профиль"));
     AppendMenuW(file,MF_STRING,ID_PROFILE_OPEN,tr(L"&Open profile…\tCtrl+O",L"&Открыть профиль…\tCtrl+O"));
     AppendMenuW(file,MF_STRING,ID_PROFILE_EDIT,tr(L"&Edit profile / ranges…",L"&Изменить профиль / диапазоны…"));
@@ -385,7 +477,8 @@ static void create_menu(void) {
     AppendMenuW(scan,MF_STRING,ID_SCAN,tr(L"&Scan\tF5",L"&Сканировать\tF5"));
     AppendMenuW(scan,MF_STRING,ID_STOP,tr(L"S&top\tEsc",L"&Остановить\tEsc"));
     AppendMenuW(scan,MF_SEPARATOR,0,NULL);
-    AppendMenuW(scan,MF_STRING,ID_SINGLE,tr(L"Single &host…",L"&Отдельный узел…"));
+    AppendMenuW(scan,MF_STRING,ID_MANUAL_RANGE,tr(L"Scan IP &range…",L"Сканировать &диапазон…"));
+    AppendMenuW(scan,MF_STRING,ID_SINGLE,tr(L"Scan &host…",L"Сканировать &узел…"));
     AppendMenuW(scan,MF_STRING,ID_PORTS,tr(L"Scan &ports",L"Сканировать &порты"));
     AppendMenuW(scan,MF_STRING,ID_CUSTOM,tr(L"&Custom ports…",L"Произвольные пор&ты…"));
     AppendMenuW(scan,MF_STRING,ID_PING,L"&Ping"); AppendMenuW(scan,MF_STRING,ID_TRACE,tr(L"&Traceroute",L"&Трассировка"));
@@ -394,31 +487,54 @@ static void create_menu(void) {
     AppendMenuW(scan,MF_STRING,ID_RESCAN,tr(L"&Rescan host",L"Повторно проверить &узел"));
     AppendMenuW(view,MF_STRING,ID_REFRESH,tr(L"Refresh &interfaces",L"&Обновить интерфейсы"));
     AppendMenuW(view,MF_STRING,ID_STATISTICS,tr(L"&Statistics",L"&Статистика"));
+    AppendMenuW(view,MF_STRING,ID_AUTOSIZE_COLUMNS,tr(L"Fit columns to contents",L"Подобрать ширину колонок"));
     AppendMenuW(language,MF_STRING | (app.system_language ? MF_CHECKED : 0),ID_SYSTEM_LANGUAGE,tr(L"System language (default)",L"Язык системы (по умолчанию)"));
     AppendMenuW(language,MF_SEPARATOR,0,NULL);
     AppendMenuW(language,MF_STRING | (!app.system_language && !app.russian ? MF_CHECKED : 0),ID_EN,L"English");
     AppendMenuW(language,MF_STRING | (!app.system_language && app.russian ? MF_CHECKED : 0),ID_RU,L"Русский");
-    AppendMenuW(view,MF_POPUP,(UINT_PTR)language,tr(L"&Language",L"&Язык"));
+    AppendMenuW(settings,MF_POPUP,(UINT_PTR)language,tr(L"&Language",L"&Язык"));
     HMENU theme=CreatePopupMenu();const wchar_t *themes[]={tr(L"System (default)",L"Системная (по умолчанию)"),tr(L"Light",L"Светлая"),tr(L"Dark",L"Тёмная")};
     for(unsigned i=0;i<3;++i)AppendMenuW(theme,MF_STRING,ID_THEME_SYSTEM+i,themes[i]);
     CheckMenuRadioItem(theme,ID_THEME_SYSTEM,ID_THEME_DARK,ID_THEME_SYSTEM+win_theme_mode(),MF_BYCOMMAND);
-    AppendMenuW(view,MF_POPUP,(UINT_PTR)theme,tr(L"&Theme",L"&Тема"));
+    AppendMenuW(settings,MF_POPUP,(UINT_PTR)theme,tr(L"&Theme",L"&Тема"));
     for (unsigned i = 0; i < 5; ++i) { wchar_t label[64]; swprintf_s(label,64,L"%u %ls",intervals[i],tr(L"seconds",L"секунд")); AppendMenuW(interval,MF_STRING | (app.monitor_interval == intervals[i] ? MF_CHECKED : 0),ID_INTERVAL_FIRST+i,label); }
-    AppendMenuW(view,MF_POPUP,(UINT_PTR)interval,tr(L"Monitoring &interval",L"&Интервал мониторинга"));
+    AppendMenuW(settings,MF_POPUP,(UINT_PTR)interval,tr(L"Monitoring &interval",L"&Интервал мониторинга"));
+    HMENU mac = CreatePopupMenu();
+    const wchar_t *mac_formats[] = {L"XX:XX:XX:XX:XX:XX", L"XX-XX-XX-XX-XX-XX", L"XXXXXXXXXXXX"};
+    for (unsigned i = 0; i < MAC_FORMAT_COUNT; ++i) AppendMenuW(mac,MF_STRING,ID_MAC_FORMAT_FIRST+i,mac_formats[i]);
+    CheckMenuRadioItem(mac,ID_MAC_FORMAT_FIRST,ID_MAC_FORMAT_FIRST+MAC_FORMAT_COUNT-1,ID_MAC_FORMAT_FIRST+app.mac_format,MF_BYCOMMAND);
+    AppendMenuW(settings,MF_POPUP,(UINT_PTR)mac,tr(L"&MAC address format",L"&Формат MAC-адресов"));
+    HMENU port_settings = CreatePopupMenu();
+    AppendMenuW(port_settings,MF_STRING,ID_DEFAULT_PORTS,tr(L"Edit list…",L"Изменить список…"));
+    AppendMenuW(port_settings,MF_STRING | (app.default_port_count ? 0 : MF_GRAYED),ID_RESET_PORTS,tr(L"Restore defaults",L"Вернуть стандартные"));
+    AppendMenuW(settings,MF_POPUP,(UINT_PTR)port_settings,tr(L"Default TCP &ports",L"TCP-п&орты по умолчанию"));
+    AppendMenuW(settings,MF_SEPARATOR,0,NULL);
+    AppendMenuW(settings,MF_STRING,ID_HIDE_TO_TRAY,tr(L"&Hide to notification area",L"С&прятать в трей"));
+    HMENU behavior = CreatePopupMenu();
+    AppendMenuW(behavior,MF_STRING | (app.minimize_to_tray ? MF_CHECKED : 0),ID_MINIMIZE_TO_TRAY,tr(L"Minimize to notification area",L"Сворачивать в трей"));
+    AppendMenuW(behavior,MF_SEPARATOR,0,NULL);
+    for (unsigned i = 0; i < ARRAYSIZE(preferences); ++i) {
+        AppendMenuW(behavior,MF_STRING | (*preferences[i].value ? MF_CHECKED : 0),ID_OPTION_FIRST+i,tr(preferences[i].en,preferences[i].ru));
+    }
+    AppendMenuW(settings,MF_POPUP,(UINT_PTR)behavior,tr(L"Application behavior",L"Поведение программы"));
+    if (!app.persistent) {
+        AppendMenuW(settings,MF_SEPARATOR,0,NULL);
+        AppendMenuW(settings,MF_STRING | MF_GRAYED,0,tr(L"! Settings are saved after saving or opening a profile",L"! Настройки сохраняются после сохранения или открытия профиля"));
+    }
     AppendMenuW(help,MF_STRING,ID_ABOUT,tr(L"&About",L"&О программе"));
     AppendMenuW(menu,MF_POPUP,(UINT_PTR)file,tr(L"&File",L"&Файл"));
     AppendMenuW(menu,MF_POPUP,(UINT_PTR)scan,tr(L"&Scan",L"&Сканирование"));
     AppendMenuW(menu,MF_POPUP,(UINT_PTR)view,tr(L"&View",L"&Вид"));
+    AppendMenuW(menu,MF_POPUP,(UINT_PTR)settings,tr(L"S&ettings",L"&Настройки"));
     AppendMenuW(menu,MF_POPUP,(UINT_PTR)help,tr(L"&Help",L"&Справка"));
     win_theme_menu(menu,true);SetMenu(app.window,menu); if (old) win_theme_destroy_menu(old); DrawMenuBar(app.window);win_theme_menu_edge(app.window,NULL);
 }
 static void localize(void) {
     create_menu();
-    const wchar_t *buttons[] = {tr(L"Scan",L"Сканировать"),tr(L"Stop",L"Стоп"),tr(L"Refresh",L"Обновить"),tr(L"Host",L"Узел"),tr(L"Monitoring",L"Мониторинг"),tr(L"Export",L"Экспорт")};
-    const int ids[] = {ID_SCAN,ID_STOP,ID_REFRESH,ID_SINGLE,ID_MONITOR,ID_EXPORT_MENU};
+    const wchar_t *buttons[] = {tr(L"Scan",L"Сканировать"),tr(L"Stop",L"Стоп"),tr(L"Refresh",L"Обновить"),tr(L"Host",L"Узел"),tr(L"Monitoring",L"Мониторинг"),tr(L"Export",L"Экспорт"),tr(L"To tray",L"В трей")};
     HDC toolbar_dc = GetDC(app.toolbar); HGDIOBJ previous_font = SelectObject(toolbar_dc,app.font);
     TEXTMETRICW metrics; GetTextMetricsW(toolbar_dc,&metrics); int height = metrics.tmHeight > px(20) ? metrics.tmHeight : px(20); SendMessageW(app.toolbar,TB_SETBUTTONSIZE,0,MAKELPARAM(1,height+px(10)));
-    for (int i = 0; i < 6; ++i) { SIZE extent = {0}; GetTextExtentPoint32W(toolbar_dc,buttons[i],(int)wcslen(buttons[i]),&extent); TBBUTTONINFOW b = {0}; b.cbSize = sizeof(b); b.dwMask = TBIF_TEXT|TBIF_SIZE|TBIF_STYLE; b.fsStyle = BTNS_SHOWTEXT|(i == 4 ? BTNS_CHECK : i == 5 ? BTNS_DROPDOWN : BTNS_BUTTON); b.cx = (WORD)(extent.cx+px(i == 5 ? 64 : 48)); b.pszText = (wchar_t *)buttons[i]; SendMessageW(app.toolbar,TB_SETBUTTONINFOW,ids[i],(LPARAM)&b); }
+    for (size_t i = 0; i < ARRAYSIZE(toolbar_ids); ++i) { SIZE extent = {0}; GetTextExtentPoint32W(toolbar_dc,buttons[i],(int)wcslen(buttons[i]),&extent); TBBUTTONINFOW b = {0}; b.cbSize = sizeof(b); b.dwMask = TBIF_TEXT|TBIF_SIZE|TBIF_STYLE; b.fsStyle = BTNS_SHOWTEXT|(toolbar_ids[i] == ID_MONITOR ? BTNS_CHECK : toolbar_ids[i] == ID_EXPORT_MENU ? BTNS_DROPDOWN : BTNS_BUTTON); b.cx = (WORD)(extent.cx+px(toolbar_ids[i] == ID_EXPORT_MENU ? 64 : 48)); b.pszText = (wchar_t *)buttons[i]; SendMessageW(app.toolbar,TB_SETBUTTONINFOW,toolbar_ids[i],(LPARAM)&b); }
     SelectObject(toolbar_dc,previous_font); ReleaseDC(app.toolbar,toolbar_dc);
     SendMessageW(app.filter,EM_SETCUEBANNER,TRUE,(LPARAM)tr(L"Filter hosts…",L"Фильтр устройств…"));
     for (int i = 0; i < 10; ++i) { LVCOLUMNW c = {0}; c.mask = LVCF_TEXT; c.pszText = (wchar_t *)(app.russian ? columns_ru[i] : columns_en[i]); ListView_SetColumn(app.list,i,&c); }
@@ -428,8 +544,9 @@ static void localize(void) {
     for (int i = 0; i < 4; ++i) { LVCOLUMNW c = {0}; c.mask = LVCF_TEXT; c.pszText = (wchar_t *)log_columns[i]; ListView_SetColumn(app.log_view,i,&c); }
     sync_log(true);
     if (app.profile_root) { TVITEMW item = {0}; item.mask = TVIF_TEXT; item.hItem = app.profile_root; item.pszText = (wchar_t *)tr(L"Saved profiles",L"Сохранённые профили"); TreeView_SetItem(app.tree,&item); }
+    if (app.manual_root) { TVITEMW item = {0}; item.mask = TVIF_TEXT; item.hItem = app.manual_root; item.pszText = (wchar_t *)tr(L"Manual scans",L"Ручные сканирования"); TreeView_SetItem(app.tree,&item); }
     SendMessageW(app.toolbar,TB_AUTOSIZE,0,0);
-    for (size_t i = 0; i < app.host_count; ++i) update_row(i);
+    for (size_t i = 0; i < app.area->host_count; ++i) update_row(i);
     update_summary(); update_status(); show_detail(); layout();
 }
 static void history_attach(void) {
@@ -441,26 +558,46 @@ static void history_attach(void) {
 }
 static void history_save(void) {
     if(app.smoke || !app.persistent || !app.history_path[0] || app.history_blocked || app.history_pending || app.history_job || !app.history_dirty)return;
-    app.history_job=history_store_start(app.history_path,&app.profile,&app.model,false,0);app.history_loading=false;
-    if(app.history_job){app.history_dirty=false;app.history_due=GetTickCount64()+5000;}
+    app.history_job=history_store_start(app.history_path,&app.profile,&app.primary.model,false,0);app.history_loading=false;
+    if(app.history_job){strcpy_s(app.history_job_path,sizeof(app.history_job_path),app.history_path);app.history_dirty=false;app.history_due=GetTickCount64()+5000;}
 }
 static void history_tick(void) {
     if(app.history_job && history_store_done(app.history_job)){
-        bool ok=history_store_success(app.history_job);
-        if(app.history_loading && ok){history_store_apply(app.history_job,&app.model);app.history_loading=false;for(size_t i=0;i<app.host_count;++i)update_row(i);sync_log(true);show_detail();update_status();}
-        if(!ok){app.history_blocked=true;MessageBoxW(app.window,tr(L"History could not be read or saved. Existing history was preserved; automatic writes are disabled for this session.",L"Не удалось прочитать или сохранить историю. Существующий файл сохранён; автоматическая запись в этой сессии отключена."),L"Look@LAN-ng",MB_ICONWARNING);}
-        history_store_free(app.history_job);app.history_job=NULL;app.history_loading=false;
+        bool ok = history_store_success(app.history_job);
+        bool same_profile = !strcmp(app.history_job_path,app.history_path);
+        bool restore = app.history_loading && ok && same_profile;
+        if (restore) history_store_apply(app.history_job,&app.primary.model);
+        history_store_free(app.history_job);
+        app.history_job = NULL;
+        app.history_loading = false;
+        if (!ok && same_profile) app.history_blocked = true;
+        if (restore && app.area == &app.primary) {
+            for (size_t i = 0; i < app.primary.host_count; ++i) update_row(i);
+            sync_log(true); show_detail(); update_status();
+        }
+        if (!ok && !app.closing) MessageBoxW(app.window,
+            same_profile ? tr(L"History could not be read or saved. Automatic writes for this profile are disabled for this session.",L"Не удалось прочитать или сохранить историю. Автоматическая запись для этого профиля в текущем сеансе отключена.") :
+                tr(L"Could not save the previous profile's history.",L"Не удалось сохранить историю предыдущего профиля."),L"Look@LAN-ng",MB_ICONWARNING);
     }
-    if(!app.history_job && app.history_pending){app.history_job=history_store_start(app.history_path,&app.profile,&app.model,true,app.interfaces[app.selected].index);app.history_loading=app.history_job!=NULL;app.history_pending=false;if(!app.history_job)app.history_blocked=true;}
+    if(!app.history_job && app.history_pending){app.history_job=history_store_start(app.history_path,&app.profile,&app.primary.model,true,app.interfaces[app.selected].index);app.history_loading=app.history_job!=NULL;app.history_pending=false;if(app.history_job)strcpy_s(app.history_job_path,sizeof(app.history_job_path),app.history_path);else app.history_blocked=true;}
     if(!app.scanning && !app.closing && GetTickCount64()>=app.history_due)history_save();
 }
-static bool history_close_ready(void){history_tick();history_save();return !app.history_job && !app.history_pending;}
+static void manual_save_tick(void) {
+    if (!app.manual_save_job || !history_store_done(app.manual_save_job)) return;
+    bool saved = history_store_success(app.manual_save_job);
+    history_store_free(app.manual_save_job);
+    app.manual_save_job = NULL;
+    if (!saved && !app.closing) MessageBoxW(app.window,tr(L"Profile saved, but its scan history could not be written.",L"Профиль сохранён, но записать историю сканирования не удалось."),L"Look@LAN-ng",MB_ICONWARNING);
+}
+static bool history_close_ready(void){history_tick();history_save();manual_save_tick();return !app.history_job && !app.history_pending && !app.manual_save_job;}
 static void reset_session(void) {
+    app.area = &app.primary;
+    app.scan_area = NULL;
     app.history_path[0]=0;app.history_pending=false;app.history_dirty=false;app.history_blocked=false;
-    ++app.session; win_tools_cancel(app.tools_job); details_reset(&app.details); app.trace_count = 0; app.trace_target = 0;
+    ++app.session; win_tools_cancel(app.tools_job); details_reset(&app.area->details); app.area->trace_count = 0; app.area->trace_target = 0;
     app.generation = 0; app.has_monitor_range = false;
     app.started = app.elapsed = 0;
-    monitor_init(&app.model,app.hosts,&app.host_count,HOST_CAPACITY,app.log,LOG_CAPACITY);
+    monitor_init(&app.primary.model,primary_hosts,&app.primary.host_count,HOST_CAPACITY,primary_log,LOG_CAPACITY);
     app.displayed_log_sequence = 0; ListView_DeleteAllItems(app.list); ListView_DeleteAllItems(app.log_view);
 }
 static void bind_profile_interface(void) {
@@ -481,7 +618,8 @@ static void populate_saved_profiles(void) {
 }
 static void enumerate(void) {
     if (app.scanning || app.monitoring || app.history_job || app.history_pending) return;
-    app.selected = -1; app.loading_tree = true; TreeView_DeleteAllItems(app.tree); app.profile_root = NULL; app.loading_tree = false;
+    select_area(&app.primary);
+    app.selected = -1; app.loading_tree = true; TreeView_DeleteAllItems(app.tree); app.profile_root = NULL; app.manual_root = NULL; app.loading_tree = false;
     DWORD error = win_enumerate(app.interfaces,MAX_INTERFACES,&app.interface_count);
     if (error) { wchar_t msg[128]; swprintf_s(msg,128,L"%ls (%lu)",tr(L"Cannot enumerate interfaces",L"Не удалось получить интерфейсы"),error); MessageBoxW(app.window,msg,L"Look@LAN-ng",MB_ICONWARNING); }
     HTREEITEM selected = NULL; uint32_t best = UINT32_MAX;
@@ -499,20 +637,23 @@ static void enumerate(void) {
     if (selected) {
         TVITEMW item={0};item.mask=TVIF_PARAM;item.hItem=selected;TreeView_GetItem(app.tree,&item);
         app.selected=(int)item.lParam;app.loading_tree=true;TreeView_SelectItem(app.tree,selected);app.loading_tree=false;
-        for(size_t i=0;i<app.host_count;++i)app.hosts[i].interface_index=app.interfaces[app.selected].index;
+        for(size_t i=0;i<app.area->host_count;++i)app.area->hosts[i].interface_index=app.interfaces[app.selected].index;
         bind_profile_interface();
     }
     populate_saved_profiles();
+    populate_manual();
     update_summary(); update_status();
 }
 static void scan_started(ipv4_range_t range, bool track_absent) {
     app.generation = app.backend.generation; app.scanning = true; app.started = GetTickCount64(); app.elapsed = 0; app.round_healthy = true;
-    monitor_begin(&app.model,range,app.interfaces[app.selected].index,track_absent,(uint64_t)time(NULL));
+    app.scan_area = app.area;
+    monitor_begin(&app.scan_area->model,range,active_interface()->index,track_absent,(uint64_t)time(NULL));
     sync_log(false); show_detail(); update_status();
 }
 static void profile_scan_started(void) {
     app.generation = app.backend.generation; app.scanning = true; app.started = GetTickCount64(); app.elapsed = 0; app.round_healthy = true;
-    monitor_begin_ranges(&app.model,app.backend.ranges,app.backend.range_count,app.interfaces[app.selected].index,true,(uint64_t)time(NULL));
+    app.scan_area = &app.primary;
+    monitor_begin_ranges(&app.scan_area->model,app.backend.ranges,app.backend.range_count,app.interfaces[app.selected].index,true,(uint64_t)time(NULL));
     sync_log(false); show_detail(); update_status();
 }
 static bool confirm_large_scan(const wchar_t *text) {
@@ -521,7 +662,8 @@ static bool confirm_large_scan(const wchar_t *text) {
     app.dialog_open = false; return answer == IDYES;
 }
 static void begin_scan(void) {
-    if (app.scanning || app.tools_job || app.closing || app.history_pending || app.history_loading || app.selected < 0) return;
+    if (app.scanning || app.tools_job || app.closing || app.history_pending || app.history_loading || !active_interface()) return;
+    if (app.area != &app.primary) { repeat_manual(); return; }
     char error[128]; if (!profile_validate(&app.profile,error,sizeof(error))) { MessageBoxW(app.window,tr(L"Configure a valid scan profile first.",L"Сначала настройте корректный профиль сканирования."),L"Look@LAN-ng",MB_ICONWARNING); return; }
     uint64_t total; if (!ranges_normalize(app.profile.ranges,&app.profile.range_count,&total)) return;
     if (total > INT32_MAX) { MessageBoxW(app.window,tr(L"The selected ranges are too large. Reduce them in the profile.",L"Выбранные диапазоны слишком велики. Уменьшите их в профиле."),L"Look@LAN-ng",MB_ICONWARNING); return; }
@@ -531,7 +673,7 @@ static void begin_scan(void) {
     app.monitor_range = app.profile.ranges[0]; app.has_monitor_range = true; profile_scan_started();
 }
 static void toggle_monitoring(void) {
-    if (app.closing || app.selected < 0) return;
+    if (app.closing || app.area != &app.primary || app.selected < 0) return;
     app.monitoring = !app.monitoring;
     if (app.monitoring) {
         if (!app.has_monitor_range && !app.scanning) begin_scan();
@@ -542,9 +684,9 @@ static void toggle_monitoring(void) {
 }
 static void monitoring_tick(void) {
     if (!app.monitoring || !app.has_monitor_range || app.scanning || app.tools_job || app.closing || app.dialog_open || win_scan_running(&app.backend) || GetTickCount64() < app.next_monitor) return;
-    if (win_profile_scan_start(&app.backend,&app.interfaces[app.selected],&app.profile,true,app.hosts,app.host_count)) profile_scan_started();
+    if (win_profile_scan_start(&app.backend,&app.interfaces[app.selected],&app.profile,true,app.area->hosts,app.area->host_count)) profile_scan_started();
     else {
-        app.monitoring = false; monitor_note(&app.model,MON_SCAN_ERROR,"Cannot start monitoring worker",(uint64_t)time(NULL));
+        app.monitoring = false; monitor_note(&app.area->model,MON_SCAN_ERROR,"Cannot start monitoring worker",(uint64_t)time(NULL));
         sync_log(false); update_summary(); update_status();
     }
 }
@@ -572,14 +714,291 @@ static bool input_box(const wchar_t *title, const wchar_t *prompt, wchar_t *text
     bool accepted = DialogBoxParamW(GetModuleHandleW(NULL),MAKEINTRESOURCEW(IDD_INPUT),app.window,input_proc,(LPARAM)&input) == IDOK;
     app.dialog_open = false; return accepted;
 }
+static bool set_default_ports(const wchar_t *text) {
+    char ascii[2048];
+    size_t count = 0;
+    uint16_t ports[ARRAYSIZE(app.default_ports)];
+    if (*text && (!WideCharToMultiByte(CP_UTF8,0,text,-1,ascii,sizeof(ascii),NULL,NULL) ||
+        !ports_parse(ascii,strlen(ascii),ports,ARRAYSIZE(ports),&count))) return false;
+    memcpy(app.default_ports,ports,count*sizeof(*ports));
+    app.default_port_count = count;
+    wcscpy_s(app.default_ports_text,ARRAYSIZE(app.default_ports_text),text);
+    return true;
+}
+static void apply_default_ports(profile_t *profile) {
+    profile->port_count = app.default_port_count ? app.default_port_count : discovery_port_count;
+    memcpy(profile->ports,app.default_port_count ? app.default_ports : discovery_ports,profile->port_count*sizeof(*profile->ports));
+}
+static void edit_default_ports(void) {
+    wchar_t text[2048] = L"";
+    wcscpy_s(text,ARRAYSIZE(text),app.default_ports_text);
+    if (!text[0]) {
+        for (size_t i = 0; i < quick_port_count; ++i) {
+            wchar_t port[12]; swprintf_s(port,12,L"%ls%u",i ? L"," : L"",(unsigned)quick_ports[i]);
+            wcscat_s(text,ARRAYSIZE(text),port);
+        }
+    }
+    while (input_box(tr(L"Default TCP ports",L"TCP-порты по умолчанию"),
+        tr(L"Add ports or ranges, e.g. 443, 8000-8100. Saved profiles keep their own list.",L"Добавьте порты или диапазоны, например 443, 8000-8100. У сохранённых профилей свои списки."),text,ARRAYSIZE(text))) {
+        if (set_default_ports(text)) {
+            if (!app.custom_profile) apply_default_ports(&app.profile);
+            create_menu(); save_settings();
+            return;
+        }
+        MessageBoxW(app.window,tr(L"Enter up to 4096 TCP ports (1–65535).",L"Укажите до 4096 TCP-портов (1–65535)."),L"Look@LAN-ng",MB_ICONWARNING);
+    }
+}
+static void select_area(scan_area_t *area) {
+    if (app.area != area) {
+        ++app.session;
+        win_tools_cancel(app.tools_job);
+        app.area = area;
+    }
+    SendMessageW(app.list,WM_SETREDRAW,FALSE,0);
+    ListView_DeleteAllItems(app.list);
+    for (size_t i = 0; i < area->host_count; ++i) update_row(i);
+    ListView_SortItems(app.list,compare_rows,0);
+    SendMessageW(app.list,WM_SETREDRAW,TRUE,0);
+    InvalidateRect(app.list,NULL,FALSE);
+    sync_log(true);
+    update_summary();
+    update_status();
+    show_detail();
+}
+static void populate_manual(void) {
+    if (!app.manual_count) return;
+    bool loading = app.loading_tree;
+    app.loading_tree = true;
+    if (app.manual_root) TreeView_DeleteItem(app.tree,app.manual_root);
+    TVINSERTSTRUCTW node = {0};
+    node.hParent = TVI_ROOT;
+    node.hInsertAfter = TVI_LAST;
+    node.item.mask = TVIF_TEXT | TVIF_PARAM;
+    node.item.pszText = (wchar_t *)tr(L"Manual scans",L"Ручные сканирования");
+    node.item.lParam = -MANUAL_TREE_FIRST+1;
+    app.manual_root = TreeView_InsertItem(app.tree,&node);
+    for (size_t i = 0; i < app.manual_count; ++i) {
+        node.hParent = app.manual_root;
+        node.item.pszText = app.manual[i]->label;
+        node.item.lParam = -(LPARAM)(MANUAL_TREE_FIRST+i);
+        app.manual[i]->item = TreeView_InsertItem(app.tree,&node);
+    }
+    TreeView_Expand(app.tree,app.manual_root,TVE_EXPAND);
+    if (app.area != &app.primary) TreeView_SelectItem(app.tree,app.area->item);
+    app.loading_tree = loading;
+}
+static bool manual_range_valid(ipv4_range_t range) {
+    return range.first && range.first <= range.last && range.last < 0xe0000000u &&
+        (uint64_t)range.last-range.first+1 <= HOST_CAPACITY;
+}
+static const win_interface_t *route_for(uint32_t ip) {
+    for (size_t i = 0; i < app.interface_count; ++i) if (app.interfaces[i].ip == ip) return &app.interfaces[i];
+    SOCKADDR_INET destination = {0}, source = {0};
+    destination.Ipv4.sin_family = AF_INET;
+    destination.Ipv4.sin_addr.s_addr = htonl(ip);
+    MIB_IPFORWARD_ROW2 route;
+    DWORD index;
+    if (GetBestInterface(destination.Ipv4.sin_addr.s_addr,&index) != NO_ERROR ||
+        GetBestRoute2(NULL,index,NULL,&destination,0,&route,&source) != NO_ERROR) return NULL;
+    for (size_t i = 0; i < app.interface_count; ++i) {
+        if (app.interfaces[i].index == route.InterfaceIndex && app.interfaces[i].ip == ntohl(source.Ipv4.sin_addr.s_addr)) return &app.interfaces[i];
+    }
+    return NULL;
+}
+static const win_interface_t *manual_route(ipv4_range_t range, int requested) {
+    const win_interface_t *adapter = route_for(range.first);
+    if (!adapter || (requested >= 0 && adapter != &app.interfaces[requested]) || route_for(range.last) != adapter) return NULL;
+    if (range.first == range.last) return adapter;
+    PMIB_IPFORWARD_TABLE2 table = NULL;
+    if (GetIpForwardTable2(AF_INET,&table) != NO_ERROR) return NULL;
+    /* A longest-prefix route can change only at the boundaries of a route prefix. */
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+        const IP_ADDRESS_PREFIX *prefix = &table->Table[i].DestinationPrefix;
+        uint32_t mask = prefix->PrefixLength ? UINT32_MAX << (32-prefix->PrefixLength) : 0;
+        uint32_t first = ntohl(prefix->Prefix.Ipv4.sin_addr.s_addr) & mask;
+        uint64_t after = (uint64_t)(first | ~mask)+1;
+        if ((first > range.first && first <= range.last && route_for(first) != adapter) ||
+            (after > range.first && after <= range.last && route_for((uint32_t)after) != adapter)) {
+            adapter = NULL;
+            break;
+        }
+    }
+    FreeMibTable(table);
+    return adapter;
+}
+typedef struct {
+    ipv4_range_t range;
+    int adapter;
+    bool last_edited, setting_last;
+} range_dialog_t;
+static INT_PTR CALLBACK range_proc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
+    LRESULT themed;
+    if (win_theme_message(dialog,message,w,l,&themed)) return (INT_PTR)themed;
+    if (message == WM_INITDIALOG) {
+        SetWindowLongPtrW(dialog,DWLP_USER,l);
+        SetWindowTextW(dialog,tr(L"Scan IP range",L"Сканировать диапазон"));
+        SetDlgItemTextW(dialog,IDC_RANGE_ADAPTER_LABEL,tr(L"Interface",L"Интерфейс"));
+        SetDlgItemTextW(dialog,IDOK,tr(L"Scan",L"Сканировать"));
+        SetDlgItemTextW(dialog,IDCANCEL,tr(L"Cancel",L"Отмена"));
+        SendDlgItemMessageW(dialog,IDC_RANGE_MODE,CB_ADDSTRING,0,(LPARAM)tr(L"Start and end addresses",L"Начальный и конечный адрес"));
+        SendDlgItemMessageW(dialog,IDC_RANGE_MODE,CB_ADDSTRING,0,(LPARAM)tr(L"Subnet (CIDR)",L"Подсеть (CIDR)"));
+        SendDlgItemMessageW(dialog,IDC_RANGE_MODE,CB_SETCURSEL,0,0);
+        SendDlgItemMessageW(dialog,IDC_RANGE_ADAPTER,CB_ADDSTRING,0,(LPARAM)tr(L"Automatic (Windows route)",L"Автоматически (по маршруту Windows)"));
+        for (size_t i = 0; i < app.interface_count; ++i) {
+            wchar_t address[32], label[180]; ip_text(app.interfaces[i].ip,address,32);
+            swprintf_s(label,180,L"%ls — %ls",app.interfaces[i].name,address);
+            SendDlgItemMessageW(dialog,IDC_RANGE_ADAPTER,CB_ADDSTRING,0,(LPARAM)label);
+        }
+        SendDlgItemMessageW(dialog,IDC_RANGE_ADAPTER,CB_SETCURSEL,0,0);
+        SendDlgItemMessageW(dialog,IDC_RANGE_FIRST,EM_SETLIMITTEXT,31,0);
+        SendDlgItemMessageW(dialog,IDC_RANGE_LAST,EM_SETLIMITTEXT,31,0);
+    } else if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(w) == IDCANCEL)) {
+        EndDialog(dialog,IDCANCEL);
+        return TRUE;
+    } else if (message != WM_COMMAND || (LOWORD(w) != IDOK && HIWORD(w) != EN_CHANGE && HIWORD(w) != CBN_SELCHANGE)) return FALSE;
+    bool cidr = SendDlgItemMessageW(dialog,IDC_RANGE_MODE,CB_GETCURSEL,0,0) == 1;
+    SetDlgItemTextW(dialog,IDC_RANGE_FIRST_LABEL,cidr ? L"CIDR" : tr(L"From IPv4",L"От IPv4"));
+    SetDlgItemTextW(dialog,IDC_RANGE_LAST_LABEL,tr(L"To IPv4",L"До IPv4"));
+    ShowWindow(GetDlgItem(dialog,IDC_RANGE_LAST),cidr ? SW_HIDE : SW_SHOW);
+    ShowWindow(GetDlgItem(dialog,IDC_RANGE_LAST_LABEL),cidr ? SW_HIDE : SW_SHOW);
+    char first[32], last[32];
+    GetDlgItemTextA(dialog,IDC_RANGE_FIRST,first,sizeof(first));
+    range_dialog_t *state = (range_dialog_t *)GetWindowLongPtrW(dialog,DWLP_USER);
+    if (!cidr && state && message == WM_COMMAND && HIWORD(w) == EN_CHANGE && LOWORD(w) == IDC_RANGE_LAST && !state->setting_last) state->last_edited = true;
+    if (!cidr && state && !state->last_edited && !state->setting_last && message == WM_COMMAND &&
+        (LOWORD(w) == IDC_RANGE_FIRST || LOWORD(w) == IDC_RANGE_MODE)) {
+        char suggested[32];
+        strcpy_s(suggested,sizeof(suggested),first);
+        unsigned dots = 0;
+        for (size_t i = 0; first[i] && i < sizeof(suggested)-4; ++i) {
+            if (first[i] == '.' && ++dots == 3) {
+                memcpy(suggested+i+1,"254",4);
+                break;
+            }
+        }
+        state->setting_last = true;
+        SetDlgItemTextA(dialog,IDC_RANGE_LAST,suggested);
+        state->setting_last = false;
+    }
+    GetDlgItemTextA(dialog,IDC_RANGE_LAST,last,sizeof(last));
+    ipv4_range_t range;
+    bool valid = cidr ? strchr(first,'/') && range_parse(first,strlen(first),&range) :
+        ipv4_parse(first,strlen(first),&range.first) && ipv4_parse(last,strlen(last),&range.last);
+    valid = valid && manual_range_valid(range);
+    wchar_t status[240];
+    if (valid) swprintf_s(status,240,L"%ls: %u",tr(L"Addresses",L"Адресов"),(unsigned)(range.last-range.first+1));
+    else wcscpy_s(status,240,cidr ? tr(L"Enter an IPv4 subnet, e.g. 192.168.1.0/24.",L"Введите подсеть IPv4, например 192.168.1.0/24.") :
+        tr(L"Enter up to 65,536 unicast addresses, e.g. 192.168.1.1 to 192.168.1.254.",L"Введите до 65 536 обычных IPv4-адресов, например от 192.168.1.1 до 192.168.1.254."));
+    EnableWindow(GetDlgItem(dialog,IDOK),valid);
+    SetDlgItemTextW(dialog,IDC_RANGE_STATUS,status);
+    if (valid && message == WM_COMMAND && LOWORD(w) == IDOK) {
+        if (!state) return TRUE;
+        int requested = (int)SendDlgItemMessageW(dialog,IDC_RANGE_ADAPTER,CB_GETCURSEL,0,0)-1;
+        const win_interface_t *adapter = manual_route(range,requested);
+        if (!adapter) {
+            SetDlgItemTextW(dialog,IDC_RANGE_STATUS,tr(L"No matching route, or routes differ. Check the interface or split the range.",L"Маршрут недоступен или меняется. Проверьте интерфейс или разделите диапазон."));
+            return TRUE;
+        }
+        if (range.last-range.first+1 > 4096 && MessageBoxW(dialog,tr(L"Scan more than 4096 addresses?",L"Сканировать более 4096 адресов?"),L"Look@LAN-ng",MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES) return TRUE;
+        state->range = range;
+        state->adapter = (int)(adapter-app.interfaces);
+        EndDialog(dialog,IDOK);
+    }
+    return TRUE;
+}
+static void free_manual(scan_area_t *area) {
+    free(area->model.log);
+    free(area->hosts);
+    free(area);
+}
+static void start_manual(ipv4_range_t range, const win_interface_t *adapter, const wchar_t *name, bool single) {
+    scan_area_t *area = NULL;
+    for (size_t i = 0; i < app.manual_count; ++i) {
+        scan_area_t *candidate = app.manual[i];
+        if (candidate->single == single && candidate->range.first == range.first && candidate->range.last == range.last &&
+            candidate->adapter.index == adapter->index && candidate->adapter.ip == adapter->ip) { area = candidate; break; }
+    }
+    bool fresh = !area;
+    if (fresh && app.manual_count < MANUAL_LIMIT) {
+        area = calloc(1,sizeof(*area));
+        if (area) {
+            size_t capacity = (size_t)(range.last-range.first)+1;
+            area->hosts = calloc(capacity,sizeof(*area->hosts));
+            monitor_event_t *log = calloc(MANUAL_LOG_CAPACITY,sizeof(*log));
+            monitor_init(&area->model,area->hosts,&area->host_count,capacity,log,MANUAL_LOG_CAPACITY);
+            if (!area->hosts || !log) { free_manual(area); area = NULL; }
+        }
+    }
+    if (!area) {
+        MessageBoxW(app.window,tr(L"Cannot create a manual scan area. Up to eight areas can be open in this session.",L"Не удалось создать область. За один запуск доступно до восьми ручных областей."),L"Look@LAN-ng",MB_ICONWARNING);
+        return;
+    }
+    profile_t *settings = malloc(sizeof(*settings));
+    if (!settings) { if (fresh) free_manual(area); return; }
+    *settings = app.profile;
+    if (app.default_port_count) apply_default_ports(settings);
+    settings->ranges[0] = range;
+    settings->range_count = 1;
+    wchar_t address[32]; ip_text(range.first,address,32);
+    bool started = single ? win_profile_host_start(&app.backend,adapter,address,settings->ports,settings->port_count,settings) :
+        win_profile_scan_start(&app.backend,adapter,settings,false,NULL,0);
+    free(settings);
+    if (!started) {
+        if (fresh) free_manual(area);
+        MessageBoxW(app.window,tr(L"Cannot start scanner.",L"Не удалось запустить сканирование."),L"Look@LAN-ng",MB_ICONERROR);
+        return;
+    }
+    if (fresh) app.manual[app.manual_count++] = area;
+    area->range = range;
+    area->adapter = *adapter;
+    area->single = single;
+    wcscpy_s(area->label,ARRAYSIZE(area->label),name);
+    select_area(area);
+    populate_manual();
+    scan_started(range,true);
+}
+static void repeat_manual(void) {
+    scan_area_t *area = app.area;
+    const win_interface_t *adapter = manual_route(area->range,-1);
+    if (!adapter) { MessageBoxW(app.window,tr(L"The route is unavailable.",L"Маршрут недоступен."),L"Look@LAN-ng",MB_ICONWARNING); return; }
+    wchar_t label[320]; wcscpy_s(label,320,area->label);
+    start_manual(area->range,adapter,label,area->single);
+}
+static void manual_range_scan(void) {
+    if (app.scanning || app.monitoring || app.tools_job || app.closing || app.history_loading || app.history_pending) return;
+    range_dialog_t choice = {0};
+    app.dialog_open = true;
+    INT_PTR accepted = DialogBoxParamW(GetModuleHandleW(NULL),MAKEINTRESOURCEW(IDD_MANUAL_RANGE),app.window,range_proc,(LPARAM)&choice);
+    app.dialog_open = false;
+    if (accepted != IDOK || app.closing) return;
+    wchar_t first[32], last[32], label[80];
+    ip_text(choice.range.first,first,32); ip_text(choice.range.last,last,32);
+    swprintf_s(label,80,L"%ls – %ls",first,last);
+    start_manual(choice.range,&app.interfaces[choice.adapter],label,false);
+}
 static void single_scan(bool selected, bool custom) {
-    if (app.scanning || app.tools_job || app.closing || app.history_pending || app.history_loading || app.selected < 0) return;
+    if (app.scanning || app.tools_job || app.closing || app.history_pending || app.history_loading || (!selected && app.monitoring)) return;
     wchar_t target[256] = L"";
     size_t index = selected ? selected_host() : SIZE_MAX;
-    if (index != SIZE_MAX) ip_text(ipv4_value(&app.hosts[index].address),target,256);
+    if (selected && index == SIZE_MAX) return;
+    if (index != SIZE_MAX) ip_text(ipv4_value(&app.area->hosts[index].address),target,256);
     else if (!input_box(tr(L"Single host scan",L"Сканирование узла"),tr(L"IPv4 address or host name:",L"IPv4-адрес или имя узла:"),target,256)) return;
-    uint16_t *ports = NULL; size_t count = quick_port_count;
-    const uint16_t *scan_ports = quick_ports;
+    if (index == SIZE_MAX) {
+        uint32_t address;
+        if (win_resolve_ipv4(target,&address,1500,NULL,NULL) != ERROR_SUCCESS || !manual_range_valid((ipv4_range_t){address,address})) {
+            MessageBoxW(app.window,tr(L"Enter a reachable IPv4 address or resolvable host name.",L"Введите обычный IPv4-адрес или имя, которое разрешается в IPv4."),L"Look@LAN-ng",MB_ICONWARNING);
+            return;
+        }
+        ipv4_range_t range = {address,address};
+        const win_interface_t *adapter = manual_route(range,-1);
+        if (!adapter) { MessageBoxW(app.window,tr(L"No matching network route.",L"Подходящий маршрут не найден."),L"Look@LAN-ng",MB_ICONWARNING); return; }
+        start_manual(range,adapter,target,true);
+        return;
+    }
+    const win_interface_t *adapter = active_interface();
+    if (!adapter) return;
+    uint16_t *ports = NULL; size_t count = app.default_port_count ? app.default_port_count : quick_port_count;
+    const uint16_t *scan_ports = app.default_port_count ? app.default_ports : quick_ports;
     if (custom) {
         wchar_t text[4097] = L"80,443,8080";
         if (!input_box(tr(L"Custom TCP ports",L"Произвольные TCP-порты"),tr(L"Examples: 1-1024 or 20-25,80,443",L"Примеры: 1-1024 или 20-25,80,443"),text,4097)) return;
@@ -591,7 +1010,7 @@ static void single_scan(bool selected, bool custom) {
         if (count > 4096 && !confirm_large_scan(tr(L"More than 4096 TCP ports selected. Continue?",L"Выбрано более 4096 TCP-портов. Продолжить?"))) { free(ports); return; }
         scan_ports = ports;
     }
-    bool started = win_profile_host_start(&app.backend,&app.interfaces[app.selected],target,scan_ports,count,&app.profile);
+    bool started = win_profile_host_start(&app.backend,adapter,target,scan_ports,count,&app.profile);
     free(ports);
     if (!started) { MessageBoxW(app.window,tr(L"Cannot start scanner.",L"Не удалось запустить сканирование."),L"Look@LAN-ng",MB_ICONERROR); return; }
     char address[256]; uint32_t ip = 0; int length = WideCharToMultiByte(CP_UTF8,0,target,-1,address,256,NULL,NULL);
@@ -617,6 +1036,42 @@ static void load_profile_path(const wchar_t *path) {
     bind_profile_interface(); history_attach(); localize();
     if (selected < 0) MessageBoxW(app.window,tr(L"The saved interface is unavailable. Select a network interface before scanning.",L"Сохранённый адаптер недоступен. Выберите сетевой интерфейс перед сканированием."),L"Look@LAN-ng",MB_ICONINFORMATION);
 }
+static void save_manual_profile(void) {
+    if (app.scanning || app.manual_save_job) return;
+    scan_area_t *area = app.area;
+    profile_t *profile = malloc(sizeof(*profile));
+    if (!profile) return;
+    *profile = app.profile;
+    strcpy_s(profile->name,sizeof(profile->name),"Manual scan");
+    WideCharToMultiByte(CP_UTF8,0,area->label,-1,profile->name,sizeof(profile->name),NULL,NULL);
+    strcpy_s(profile->interface_id,sizeof(profile->interface_id),area->adapter.id);
+    profile->interface_name[0] = 0;
+    WideCharToMultiByte(CP_UTF8,0,area->adapter.name,-1,profile->interface_name,sizeof(profile->interface_name),NULL,NULL);
+    profile->ranges[0] = area->range;
+    profile->range_count = 1;
+    if (app.default_port_count) apply_default_ports(profile);
+    wchar_t path[MAX_PATH] = L"Manual scan.lanprofile";
+    app.dialog_open = true;
+    bool accepted = win_profile_file_dialog(app.window,true,app.russian,path);
+    app.dialog_open = false;
+    if (accepted && !app.closing) {
+        char history[4096];
+        bool converted = WideCharToMultiByte(CP_UTF8,0,path,-1,history,sizeof(history)-12,NULL,NULL) != 0;
+        if (converted) strcat_s(history,sizeof(history),".lanhistory");
+        if (!converted || GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES || history_store_exists(history)) {
+            MessageBoxW(app.window,tr(L"Choose a new name to preserve existing profiles and history.",L"Выберите новое имя, чтобы сохранить существующие профили и их историю."),L"Look@LAN-ng",MB_ICONWARNING);
+        } else if (!win_profile_save(path,profile)) profile_error(tr(L"Cannot save profile",L"Не удалось сохранить профиль"),NULL);
+        else {
+            app.persistent = true;
+            save_settings();
+            create_menu();
+            app.manual_save_job = history_store_start(history,profile,&area->model,false,0);
+            populate_saved_profiles();
+            if (!app.manual_save_job) MessageBoxW(app.window,tr(L"Profile saved, but history writing could not start.",L"Профиль сохранён, но запись истории не запустилась."),L"Look@LAN-ng",MB_ICONWARNING);
+        }
+    }
+    free(profile);
+}
 static void profile_command(int command) {
     if (app.closing || app.history_job || app.history_pending || ((command != ID_PROFILE_SAVE) && (app.scanning || app.monitoring))) return;
     if (command == ID_PROFILE_OPEN) {
@@ -624,18 +1079,23 @@ static void profile_command(int command) {
         if (accepted) load_profile_path(path); return;
     }
     if (command == ID_PROFILE_NEW) {
-        profile_t *candidate = malloc(sizeof(*candidate)); if (!candidate) return; profile_defaults(candidate); candidate->monitor_interval_sec = app.monitor_interval;
+        profile_t *candidate = malloc(sizeof(*candidate)); if (!candidate) return; profile_defaults(candidate); apply_default_ports(candidate); candidate->monitor_interval_sec = app.monitor_interval;
         if (app.selected >= 0) { network_range(app.interfaces[app.selected].ip,app.interfaces[app.selected].prefix,&candidate->ranges[0]); candidate->range_count = 1; }
         app.dialog_open = true; bool accepted = win_profile_edit(app.window,app.russian,candidate); app.dialog_open = false;
         if (accepted) { history_save();app.profile = *candidate; app.custom_profile = true; app.profile_path[0] = 0; app.monitor_interval = app.profile.monitor_interval_sec; bind_profile_interface(); reset_session(); localize(); }
         free(candidate); return;
     }
     if (command == ID_PROFILE_EDIT) {
+        if (app.area != &app.primary) {
+            MessageBoxW(app.window,tr(L"Save this manual scan as a profile before editing it.",L"Чтобы изменить параметры ручной области, сначала сохраните её как профиль."),L"Look@LAN-ng",MB_OK);
+            return;
+        }
         app.dialog_open = true; bool changed = win_profile_edit(app.window,app.russian,&app.profile); app.dialog_open = false;
         if (changed) { app.custom_profile = true; app.monitor_interval = app.profile.monitor_interval_sec; bind_profile_interface(); localize(); }
         return;
     }
     if (command == ID_PROFILE_SAVE) {
+        if (app.area != &app.primary) { save_manual_profile(); return; }
         char error[128]; if (!profile_validate(&app.profile,error,sizeof(error))) { SetLastError(ERROR_INVALID_DATA); profile_error(tr(L"Configure a profile before saving",L"Настройте профиль перед сохранением"),error); return; }
         wchar_t path[MAX_PATH]; wcscpy_s(path,MAX_PATH,app.profile_path);
         if (!path[0]) {
@@ -645,9 +1105,20 @@ static void profile_command(int command) {
         }
         app.dialog_open = true; bool accepted = win_profile_file_dialog(app.window,true,app.russian,path); app.dialog_open = false;
         if (!accepted) return;
-        if(app.history_blocked && !_wcsicmp(path,app.profile_path)){MessageBoxW(app.window,tr(L"Existing history is unreadable. Save under a different profile name to preserve it.",L"Существующая история недоступна. Сохраните под другим именем профиля, чтобы не повредить её."),L"Look@LAN-ng",MB_ICONWARNING);return;}
+        if (!_wcsicmp(path,app.profile_path)) {
+            if (app.history_blocked) { MessageBoxW(app.window,tr(L"Existing history is unreadable. Use a new profile name.",L"Существующая история недоступна. Сохраните профиль под новым именем."),L"Look@LAN-ng",MB_ICONWARNING); return; }
+        } else {
+            wchar_t sidecar[MAX_PATH+16];
+            swprintf_s(sidecar,ARRAYSIZE(sidecar),L"%ls.lanhistory",path);
+            DWORD attributes = GetFileAttributesW(sidecar);
+            DWORD error = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+                MessageBoxW(app.window,tr(L"Choose a new profile name to preserve existing history.",L"Выберите новое имя профиля, чтобы сохранить существующую историю."),L"Look@LAN-ng",MB_ICONWARNING);
+                return;
+            }
+        }
         if (!win_profile_save(path,&app.profile)) { profile_error(tr(L"Cannot save profile",L"Не удалось сохранить профиль"),NULL); return; }
-        wcscpy_s(app.profile_path,MAX_PATH,path); app.persistent=true;history_attach();app.history_pending=false;app.history_dirty=true;history_save();save_settings();populate_saved_profiles();
+        wcscpy_s(app.profile_path,MAX_PATH,path); app.persistent=true;history_attach();app.history_pending=false;app.history_dirty=true;history_save();save_settings();create_menu();populate_saved_profiles();
     }
 }
 static void export_hosts(report_format_t format) {
@@ -658,15 +1129,16 @@ static void export_hosts(report_format_t format) {
     if (!accepted) return;
     report_options_t options = {0}; options.russian = app.russian; memcpy(options.profile_name,app.profile.name,sizeof(options.profile_name));
     WideCharToMultiByte(CP_UTF8,0,APP_COPYRIGHT_W,-1,options.copyright,sizeof(options.copyright),NULL,NULL);
-    app.export_job = win_export_start(path,format,app.hosts,app.host_count,&app.vendors,&options);
+    app.export_job = win_export_start(path,format,app.area->hosts,app.area->host_count,&app.vendors,&options);
     if (!app.export_job) { MessageBoxW(app.window,tr(L"Cannot start export.",L"Не удалось начать экспорт."),L"Look@LAN-ng",MB_ICONERROR); return; }
-    monitor_note(&app.model,MON_EXPORT_STARTED,format == REPORT_CSV ? "CSV" : format == REPORT_TXT ? "TXT" : "HTML",(uint64_t)time(NULL)); sync_log(false); update_status();
+    app.export_area = app.area;
+    monitor_note(&app.area->model,MON_EXPORT_STARTED,format == REPORT_CSV ? "CSV" : format == REPORT_TXT ? "TXT" : "HTML",(uint64_t)time(NULL)); sync_log(false); update_status();
 }
 static void export_tick(void) {
     DWORD error;
     if (!app.export_job || !win_export_done(app.export_job,&error)) return;
     win_export_release(app.export_job); app.export_job = NULL;
-    monitor_note(&app.model,error ? MON_EXPORT_ERROR : MON_EXPORT_FINISHED,error ? "File write failed / cancelled" : "Saved",(uint64_t)time(NULL)); sync_log(false); update_status();
+    monitor_note(&app.export_area->model,error ? MON_EXPORT_ERROR : MON_EXPORT_FINISHED,error ? "File write failed / cancelled" : "Saved",(uint64_t)time(NULL)); app.export_area = NULL; sync_log(false); update_status();
     if (error && !app.closing) { SetLastError(error); profile_error(tr(L"Export failed",L"Ошибка экспорта"),NULL); }
 }
 static void export_menu(void) {
@@ -678,7 +1150,7 @@ static void export_menu(void) {
 static void paint_statistics(const DRAWITEMSTRUCT *draw) {
     HDC dc = draw->hDC; RECT area = draw->rcItem; FillRect(dc,&area,win_theme_brush(THEME_SURFACE));
     HGDIOBJ old = SelectObject(dc,app.font); SetBkMode(dc,TRANSPARENT); SetTextColor(dc,win_theme_color(THEME_TEXT));
-    statistics_t s = statistics_compute(app.hosts,app.host_count,app.generation ? (uint32_t)app.backend.completed : 0);
+    statistics_t s = statistics_compute(app.area->hosts,app.area->host_count,app.generation ? (uint32_t)app.backend.completed : 0);
     const wchar_t *left[] = {tr(L"Scanned addresses",L"Проверено адресов"),tr(L"Online",L"В сети"),tr(L"Offline",L"Не в сети"),tr(L"New",L"Новые"),tr(L"Unconfirmed",L"Неподтверждённые")};
     const wchar_t *right[] = {tr(L"Table records",L"Узлов в таблице"),L"Windows",L"Linux / Unix",tr(L"Network devices",L"Сетевые устройства"),tr(L"Unknown OS (online)",L"Неизвестная ОС (в сети)")};
     size_t values[] = {s.scanned,s.online,s.offline,s.fresh,s.unknown}, os[] = {s.records,s.windows,s.unix_hosts,s.network_devices,s.unknown_os};
@@ -706,37 +1178,91 @@ static void copy_text(const wchar_t *text) {
     }
     CloseClipboard();
 }
+static INT_PTR CALLBACK about_proc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
+    LRESULT themed;
+    if (win_theme_message(dialog,message,w,l,&themed)) return (INT_PTR)themed;
+    if (message == WM_INITDIALOG) {
+#if defined(_M_ARM64) || defined(__aarch64__)
+        const wchar_t *architecture = L"ARM64";
+#elif defined(_WIN64)
+        const wchar_t *architecture = L"x64";
+#else
+        const wchar_t *architecture = L"x86";
+#endif
+        wchar_t title[128];
+        swprintf_s(title,128,L"Look@LAN-ng " APP_VERSION_W L"  ·  %ls",architecture);
+        SetWindowTextW(dialog,tr(L"About Look@LAN-ng",L"О программе Look@LAN-ng"));
+        SetDlgItemTextW(dialog,IDC_ABOUT_TITLE,title);
+        LOGFONTW heading;
+        HFONT base = (HFONT)SendMessageW(dialog,WM_GETFONT,0,0);
+        if (base && GetObjectW(base,sizeof(heading),&heading)) {
+            heading.lfWeight = FW_SEMIBOLD;
+            heading.lfHeight = MulDiv(heading.lfHeight,12,9);
+            HFONT font = CreateFontIndirectW(&heading);
+            if (font) {
+                SetWindowLongPtrW(dialog,DWLP_USER,(LONG_PTR)font);
+                SendDlgItemMessageW(dialog,IDC_ABOUT_TITLE,WM_SETFONT,(WPARAM)font,TRUE);
+            }
+        }
+        SetDlgItemTextW(dialog,IDC_ABOUT_SUBTITLE,tr(L"Portable LAN scanner and network monitor",L"Портативный LAN-сканер и монитор сети"));
+        SetDlgItemTextW(dialog,IDC_ABOUT_COMPILER_LABEL,tr(L"Compiler",L"Компилятор"));
+        SetDlgItemTextW(dialog,IDC_ABOUT_COMPILER,APP_COMPILER_W);
+        SetDlgItemTextW(dialog,IDC_ABOUT_DATE_LABEL,tr(L"Build date (UTC)",L"Дата сборки (UTC)"));
+        SetDlgItemTextW(dialog,IDC_ABOUT_DATE,APP_BUILD_DATE_W);
+        SetDlgItemTextW(dialog,IDC_ABOUT_OUI_LABEL,tr(L"MAC database",L"База MAC-адресов"));
+        SetDlgItemTextW(dialog,IDC_ABOUT_OUI,APP_OUI_W);
+        SetDlgItemTextW(dialog,IDC_ABOUT_COPYRIGHT,APP_COPYRIGHT_W);
+        SetDlgItemTextW(dialog,IDC_ABOUT_SITE,tr(L"Project website",L"Домашняя страница"));
+        SetDlgItemTextW(dialog,IDOK,tr(L"Close",L"Закрыть"));
+        SendDlgItemMessageW(dialog,IDC_ABOUT_ICON,STM_SETICON,(WPARAM)LoadIconW(GetModuleHandleW(NULL),MAKEINTRESOURCEW(1)),0);
+        return TRUE;
+    }
+    if (message == WM_COMMAND && LOWORD(w) == IDC_ABOUT_SITE) {
+        if ((INT_PTR)ShellExecuteW(dialog,L"open",L"https://github.com/nr084/Look-LAN-ng",NULL,NULL,SW_SHOWNORMAL) <= 32)
+            MessageBoxW(dialog,tr(L"Could not open the project website.",L"Не удалось открыть домашнюю страницу проекта."),L"Look@LAN-ng",MB_ICONWARNING);
+        return TRUE;
+    }
+    if (message == WM_DESTROY) {
+        HFONT font = (HFONT)GetWindowLongPtrW(dialog,DWLP_USER);
+        if (font) DeleteObject(font);
+    }
+    if (message == WM_CLOSE || (message == WM_COMMAND && (LOWORD(w) == IDOK || LOWORD(w) == IDCANCEL))) {
+        EndDialog(dialog,IDOK);
+        return TRUE;
+    }
+    return FALSE;
+}
 static void start_tool(bool trace) {
-    size_t index = selected_host(); if (index == SIZE_MAX || app.selected < 0 || app.scanning || app.closing || app.tools_job) return;
-    uint32_t target = ipv4_value(&app.hosts[index].address);
-    app.tools_job = win_tools_start(&app.backend.ping,app.interfaces[app.selected].ip,target,app.hosts[index].interface_index,app.profile.icmp_timeout_ms,trace);
+    size_t index = selected_host(); const win_interface_t *adapter = active_interface(); if (index == SIZE_MAX || !adapter || app.closing || app.tools_job) return;
+    uint32_t target = ipv4_value(&app.area->hosts[index].address);
+    app.tools_job = win_tools_start(&app.backend.ping,adapter->ip,target,app.area->hosts[index].interface_index,app.profile.icmp_timeout_ms,trace);
     if (!app.tools_job) { MessageBoxW(app.window,tr(L"Cannot start diagnostic.",L"Не удалось запустить диагностику."),L"Look@LAN-ng",MB_ICONERROR); return; }
     app.tools_trace = trace; app.tools_session = app.session;
-    if (trace) { app.trace_target = target; app.trace_interface = app.hosts[index].interface_index; app.trace_count = 0; }
+    if (trace) { app.area->trace_target = target; app.area->trace_interface = app.area->hosts[index].interface_index; app.area->trace_count = 0; }
     TabCtrl_SetCurSel(app.tabs,trace ? 6 : 2); show_detail(); update_status();
 }
 static void tools_tick(void) {
     if (!app.tools_job) return;
     bool finished = win_tools_finished(app.tools_job); ping_sample_t sample;
     while (win_tools_pop(app.tools_job,&sample)) if (app.tools_session == app.session) {
-        if (app.tools_trace) { if (app.trace_count < 30) app.trace[app.trace_count++] = sample; }
-        else details_ping_add(&app.details,sample);
+        if (app.tools_trace) { if (app.area->trace_count < 30) app.area->trace[app.area->trace_count++] = sample; }
+        else details_ping_add(&app.area->details,sample);
     }
     if (finished) { win_tools_free(app.tools_job); app.tools_job = NULL; update_status(); }
     show_detail();
 }
 static void host_action(int action) {
     size_t index = selected_host(); if (index == SIZE_MAX) return;
-    wchar_t ip[32], target[512]; ip_text(ipv4_value(&app.hosts[index].address),ip,32);
+    wchar_t ip[32], target[512]; ip_text(ipv4_value(&app.area->hosts[index].address),ip,32);
     if (action == ID_COPY_IP) { copy_text(ip); return; }
-    if (action == ID_COPY_NAME) { utf8_text(app.hosts[index].hostname,target,512); copy_text(target); return; }
-    if (action == ID_COPY_MAC) { row_text(&app.hosts[index],3,target,512); copy_text(target); return; }
+    if (action == ID_COPY_NAME) { utf8_text(app.area->hosts[index].hostname,target,512); copy_text(target); return; }
+    if (action == ID_COPY_MAC) { row_text(&app.area->hosts[index],3,target,512); copy_text(target); return; }
     if (action == ID_PROPERTIES) { TabCtrl_SetCurSel(app.tabs,0); show_detail(); SetFocus(app.detail); return; }
-    if (action == ID_ACKNOWLEDGE) { monitor_acknowledge(&app.model,index);app.history_dirty=true; update_row(index); show_detail(); update_status(); return; }
+    if (action == ID_ACKNOWLEDGE) { monitor_acknowledge(&app.area->model,index);if(app.area == &app.primary)app.history_dirty=true; update_row(index); show_detail(); update_status(); return; }
     if (action == ID_NOTES) {
-        wchar_t note[512]; utf8_text(details_note(&app.details,ipv4_value(&app.hosts[index].address),app.hosts[index].interface_index),note,512);
+        wchar_t note[512]; utf8_text(details_note(&app.area->details,ipv4_value(&app.area->hosts[index].address),app.area->hosts[index].interface_index),note,512);
         if (input_box(tr(L"Device notes (session)",L"Заметки устройства (сессия)"),tr(L"Notes, up to 511 UTF-8 bytes:",L"Заметки, до 511 байт UTF-8:"),note,512)) {
-            char utf8[512]; if (!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,note,-1,utf8,512,NULL,NULL) || !details_note_set(&app.details,ipv4_value(&app.hosts[index].address),app.hosts[index].interface_index,utf8)) MessageBoxW(app.window,tr(L"Note too long or notes capacity reached.",L"Заметка слишком длинная или достигнут лимит заметок."),L"Look@LAN-ng",MB_ICONWARNING);
+            char utf8[512]; if (!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,note,-1,utf8,512,NULL,NULL) || !details_note_set(&app.area->details,ipv4_value(&app.area->hosts[index].address),app.area->hosts[index].interface_index,utf8)) MessageBoxW(app.window,tr(L"Note too long or notes capacity reached.",L"Заметка слишком длинная или достигнут лимит заметок."),L"Look@LAN-ng",MB_ICONWARNING);
             show_detail();
         } return;
     }
@@ -744,7 +1270,7 @@ static void host_action(int action) {
     wchar_t system[MAX_PATH];
     if (action == ID_WEB || action == ID_HTTPS) {
         uint16_t port = action == ID_WEB ? 80 : 443;
-        for (unsigned i = 0; i < app.hosts[index].port_count; ++i) if (app.hosts[index].open_ports[i] == (action == ID_WEB ? 8080 : 8443)) port = app.hosts[index].open_ports[i];
+        for (unsigned i = 0; i < app.area->hosts[index].port_count; ++i) if (app.area->hosts[index].open_ports[i] == (action == ID_WEB ? 8080 : 8443)) port = app.area->hosts[index].open_ports[i];
         swprintf_s(target,512,L"%ls://%ls:%u/",action == ID_WEB ? L"http" : L"https",ip,port);
     } else if (action == ID_SMB) swprintf_s(target,512,L"\\\\%ls",ip);
     else if (action == ID_RDP) {
@@ -769,8 +1295,8 @@ static void context_menu(POINT point) {
     }
     if (selected_host() == SIZE_MAX) return;
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu,MF_STRING|(app.tools_job || app.scanning ? MF_GRAYED : 0),ID_PING,L"Ping");
-    AppendMenuW(menu,MF_STRING|(app.tools_job || app.scanning ? MF_GRAYED : 0),ID_TRACE,tr(L"Traceroute",L"Трассировка"));
+    AppendMenuW(menu,MF_STRING|(app.tools_job || !active_interface() || app.closing ? MF_GRAYED : 0),ID_PING,L"Ping");
+    AppendMenuW(menu,MF_STRING|(app.tools_job || !active_interface() || app.closing ? MF_GRAYED : 0),ID_TRACE,tr(L"Traceroute",L"Трассировка"));
     AppendMenuW(menu,MF_STRING | (app.scanning ? MF_GRAYED : 0),ID_PORTS,tr(L"Scan Ports",L"Сканировать порты"));
     AppendMenuW(menu,MF_STRING | (app.scanning ? MF_GRAYED : 0),ID_CUSTOM,tr(L"Custom ports…",L"Произвольные порты…"));
     AppendMenuW(menu,MF_STRING | (app.scanning ? MF_GRAYED : 0),ID_RESCAN,tr(L"Rescan Host",L"Повторно проверить узел"));
@@ -782,7 +1308,7 @@ static void context_menu(POINT point) {
     AppendMenuW(menu,MF_SEPARATOR,0,NULL);
     AppendMenuW(menu,MF_STRING,ID_COPY_IP,tr(L"Copy IP",L"Копировать IP")); AppendMenuW(menu,MF_STRING,ID_COPY_NAME,tr(L"Copy Hostname",L"Копировать имя узла")); AppendMenuW(menu,MF_STRING,ID_COPY_MAC,tr(L"Copy MAC",L"Копировать MAC"));
     AppendMenuW(menu,MF_STRING,ID_PROPERTIES,tr(L"Properties",L"Свойства"));
-    win_theme_menu(menu,false);int action = TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,point.x,point.y,0,app.window,NULL); DestroyMenu(menu);
+    win_theme_menu(menu,false);int action = TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,point.x,point.y,0,app.window,NULL); win_theme_destroy_menu(menu);
     if (action) SendMessageW(app.window,WM_COMMAND,(WPARAM)action,0);
 }
 static void drain_events(void) {
@@ -794,31 +1320,50 @@ static void drain_events(void) {
         return;
     }
     SendMessageW(app.list,WM_SETREDRAW,FALSE,0);
+    scan_area_t *owner = app.scan_area ? app.scan_area : app.area;
+    bool visible = owner == app.area;
+    uint64_t previous_event = owner->model.sequence;
+    bool previous_baseline = owner->model.baseline;
     for (unsigned batch = 0; batch < 256; ++batch) {
         if (batch && !win_event_pop(&app.backend,&event)) break;
         if (event.generation != app.generation) continue;
         if (event.type == NET_PING) {
             ping_sample_t sample = {0}; sample.ip = ipv4_value(&event.host.address); sample.interface_index = event.host.interface_index; sample.timestamp = (uint64_t)time(NULL); sample.received = event.host.has_latency; sample.latency_ms = event.host.latency_ms; sample.status = event.error;
-            details_ping_add(&app.details,sample); changed = true;
+            details_ping_add(&owner->details,sample); changed = true;
         } else if (event.type == NET_HOST || event.type == NET_DNS) {
             if (event.type == NET_DNS && app.backend.cancel) continue;
-            size_t index = monitor_observe(&app.model,&event.host,event.type == NET_HOST && event.host.online,(uint64_t)time(NULL));
-            if (index != SIZE_MAX) { update_row(index); changed = true; }
+            size_t index = monitor_observe(&owner->model,&event.host,event.type == NET_HOST && event.host.online,(uint64_t)time(NULL));
+            if (index != SIZE_MAX) { if (visible) update_row(index); changed = true; }
         } else if (event.type == NET_DONE) {
             app.elapsed = GetTickCount64() - app.started; app.scanning = false;
-            monitor_finish(&app.model,!event.cancelled && app.round_healthy && event.completed == app.backend.total,(uint64_t)time(NULL));
-            for (size_t i = 0; i < app.host_count; ++i) update_row(i);
-            ListView_SortItems(app.list,compare_rows,0); changed = true;
+            monitor_finish(&owner->model,!event.cancelled && app.round_healthy && event.completed == app.backend.total,(uint64_t)time(NULL));
+            if (visible) {
+                for (size_t i = 0; i < owner->host_count; ++i) update_row(i);
+                ListView_SortItems(app.list,compare_rows,0);
+            }
+            changed = true;
             app.next_monitor = GetTickCount64()+(ULONGLONG)app.monitor_interval*1000;
         } else if (event.type == NET_ERROR) {
-            app.round_healthy = false; char note[128]; snprintf(note,128,"Windows error %lu",event.error); monitor_note(&app.model,MON_SCAN_ERROR,note,(uint64_t)time(NULL));
+            app.round_healthy = false; char note[128]; snprintf(note,128,"Windows error %lu",event.error); monitor_note(&owner->model,MON_SCAN_ERROR,note,(uint64_t)time(NULL));
             if (app.backend.monitoring) { app.monitoring = false; update_summary(); }
             else if (!app.closing) { wchar_t text[256]; swprintf_s(text,256,L"%ls (%lu)",tr(L"Scan failed: host lookup or worker startup error",L"Ошибка сканирования: разрешение имени или запуск рабочих потоков"),event.error); MessageBoxW(app.window,text,L"Look@LAN-ng",MB_ICONERROR); }
         }
     }
     SendMessageW(app.list,WM_SETREDRAW,TRUE,0);
+    if (!app.smoke && previous_baseline && (app.sound_new || app.sound_offline)) {
+        bool new_device = false, offline = false;
+        for (size_t i = owner->model.log_count; i; --i) {
+            const monitor_event_t *entry = monitor_log_at(&owner->model,i-1);
+            if (entry->sequence <= previous_event) break;
+            new_device |= entry->type == MON_NEW_HOST;
+            offline |= entry->type == MON_HOST_OFFLINE;
+        }
+        if (app.sound_new && new_device) MessageBeep(MB_ICONASTERISK);
+        else if (app.sound_offline && offline) MessageBeep(MB_ICONEXCLAMATION);
+    }
     sync_log(false);
-    if (changed) { app.history_dirty=true; InvalidateRect(app.list,NULL,FALSE); show_detail(); }
+    if (changed && owner == &app.primary) app.history_dirty = true;
+    if (changed && visible) { InvalidateRect(app.list,NULL,FALSE); show_detail(); }
     update_status();
     if (app.closing && !app.tools_job && !app.export_job && history_close_ready() && win_backend_release(&app.backend)) DestroyWindow(app.window);
 }
@@ -845,6 +1390,17 @@ static void save_settings(void) {
     for (int i = 0; i < 10; ++i) { wchar_t key[32],value[32]; swprintf_s(key,32,L"Column%d",i); swprintf_s(value,32,L"%d",MulDiv(ListView_GetColumnWidth(app.list,i),96,(int)app.dpi)); WritePrivateProfileStringW(L"UI",key,value,app.ini); }
     const wchar_t *theme=win_theme_mode()==WIN_THEME_DARK?L"dark":win_theme_mode()==WIN_THEME_LIGHT?L"light":L"system";WritePrivateProfileStringW(L"UI",L"Theme",theme,app.ini);
     wchar_t interval[32]; swprintf_s(interval,32,L"%u",app.monitor_interval); WritePrivateProfileStringW(L"UI",L"MonitorInterval",interval,app.ini);
+    wchar_t mac_format[8]; swprintf_s(mac_format,8,L"%u",(unsigned)app.mac_format);
+    WritePrivateProfileStringW(L"UI",L"MacFormat",mac_format,app.ini);
+    WritePrivateProfileStringW(L"UI",L"MinimizeToTray",app.minimize_to_tray ? L"1" : L"0",app.ini);
+    WritePrivateProfileStringW(L"Scan",L"DefaultPorts",app.default_ports_text,app.ini);
+    for (unsigned i = 0; i < ARRAYSIZE(preferences); ++i) WritePrivateProfileStringW(L"UI",preferences[i].key,*preferences[i].value ? L"1" : L"0",app.ini);
+    const wchar_t *keys[] = {L"SortColumn",L"SortDescending",L"NetworkPane",L"DetailsPane"};
+    const int values[] = {app.sort_column,app.sort_direction < 0,app.split,app.bottom};
+    for (unsigned i = 0; i < ARRAYSIZE(keys); ++i) {
+        wchar_t value[24]; swprintf_s(value,24,L"%d",values[i]);
+        WritePrivateProfileStringW(L"UI",keys[i],value,app.ini);
+    }
 }
 static HIMAGELIST status_images(void) {
     int size = px(14); HIMAGELIST list = ImageList_Create(size,size,ILC_COLOR32,2,0);
@@ -883,7 +1439,7 @@ static bool dpi_smoke(void) {
         RECT target = {0,0,MulDiv(pass & 2 ? 760 : 1100,(int)dpi,96),MulDiv(pass & 2 ? 520 : 700,(int)dpi,96)};
         SendMessageW(app.window,WM_DPICHANGED,MAKELONG(dpi,dpi),(LPARAM)&target); localize();
         HDC icon_dc = GetDC(app.toolbar);
-        for (unsigned icon = 0; icon < 6; ++icon) for (unsigned enabled = 0; enabled < 2; ++enabled)
+        for (unsigned icon = 0; icon < ARRAYSIZE(toolbar_ids); ++icon) for (unsigned enabled = 0; enabled < 2; ++enabled)
             win_toolbar_icon(icon_dc,0,0,px(20),icon,enabled != 0,win_theme_color(THEME_PANEL));
         ReleaseDC(app.toolbar,icon_dc); InvalidateRect(app.toolbar,NULL,TRUE);
         HWND controls[] = {app.tree,app.list,app.tabs,app.filter,app.statistics_view};
@@ -891,7 +1447,7 @@ static bool dpi_smoke(void) {
             RECT bounds; GetWindowRect(controls[i],&bounds);
             if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return false;
         }
-        RECT button, filter; SendMessageW(app.toolbar,TB_GETITEMRECT,5,(LPARAM)&button);
+        RECT button, filter; SendMessageW(app.toolbar,TB_GETITEMRECT,ARRAYSIZE(toolbar_ids)-1,(LPARAM)&button);
         MapWindowPoints(app.toolbar,app.window,(POINT *)&button,2); GetWindowRect(app.filter,&filter); MapWindowPoints(NULL,app.window,(POINT *)&filter,2);
         if (filter.top < button.bottom && filter.left < button.right) return false;
     }
@@ -920,16 +1476,92 @@ static bool preview_bitmap(void) {
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
     SelectObject(dc,previous); DeleteObject(bitmap); DeleteDC(dc); return ok;
 }
+static void tray_remove(HWND window) {
+    NOTIFYICONDATAW icon = {sizeof(icon)};
+    icon.hWnd = window;
+    icon.uID = TRAY_ICON_ID;
+    Shell_NotifyIconW(NIM_DELETE,&icon);
+    app.in_tray = false;
+}
+static bool tray_hide(HWND window) {
+    if (app.in_tray) return true;
+    NOTIFYICONDATAW icon = {sizeof(icon)};
+    icon.hWnd = window;
+    icon.uID = TRAY_ICON_ID;
+    icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    icon.uCallbackMessage = WM_TRAY_ICON;
+    wcscpy_s(icon.szTip,ARRAYSIZE(icon.szTip),L"Look@LAN-ng");
+    if (FAILED(LoadIconMetric(GetModuleHandleW(NULL),MAKEINTRESOURCEW(1),LIM_SMALL,&icon.hIcon))) return false;
+    BOOL added = Shell_NotifyIconW(NIM_ADD,&icon);
+    DestroyIcon(icon.hIcon);
+    if (!added) return false;
+    icon.uVersion = NOTIFYICON_VERSION_4;
+    if (!Shell_NotifyIconW(NIM_SETVERSION,&icon)) {
+        tray_remove(window);
+        return false;
+    }
+    app.in_tray = true;
+    ShowWindow(window,SW_HIDE);
+    return true;
+}
+static void tray_restore(HWND window) {
+    if (app.in_tray) tray_remove(window);
+    ShowWindow(window,IsIconic(window) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(window);
+}
+static bool tray_monitor_available(void) {
+    return app.monitoring || (app.selected >= 0 && !app.scanning && !app.tools_job && !app.history_loading && !app.history_pending);
+}
+static void tray_menu(HWND window) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu,MF_STRING,ID_TRAY_OPEN,tr(L"&Open",L"&Открыть"));
+    AppendMenuW(menu,MF_STRING | (tray_monitor_available() ? 0 : MF_GRAYED),ID_TRAY_MONITOR,
+        app.monitoring ? tr(L"Stop &monitoring",L"Выключить &мониторинг") : tr(L"Start &monitoring",L"Включить &мониторинг"));
+    AppendMenuW(menu,MF_SEPARATOR,0,NULL);
+    AppendMenuW(menu,MF_STRING,ID_EXIT,tr(L"E&xit",L"Вы&ход"));
+    SetMenuDefaultItem(menu,ID_TRAY_OPEN,FALSE);
+    POINT anchor;
+    NOTIFYICONIDENTIFIER icon = {sizeof(icon)};
+    icon.hWnd = window;
+    icon.uID = TRAY_ICON_ID;
+    RECT bounds;
+    if (SUCCEEDED(Shell_NotifyIconGetRect(&icon,&bounds))) {
+        anchor.x = (bounds.left+bounds.right)/2;
+        anchor.y = bounds.top;
+    } else if (!GetCursorPos(&anchor)) {
+        DestroyMenu(menu);
+        return;
+    }
+    SetForegroundWindow(window);
+    UINT action = TrackPopupMenu(menu,TPM_RETURNCMD | TPM_RIGHTBUTTON,anchor.x,anchor.y,0,window,NULL);
+    PostMessageW(window,WM_NULL,0,0);
+    DestroyMenu(menu);
+    if (action) PostMessageW(window,WM_COMMAND,action,0);
+}
 static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM l) {
+    if (app.taskbar_created && message == app.taskbar_created) {
+        if (app.in_tray) {
+            tray_remove(window);
+            if (!app.closing && !tray_hide(window)) tray_restore(window);
+        }
+        return 0;
+    }
     LRESULT themed;if(win_theme_message(window,message,w,l,&themed))return themed;
     switch (message) {
     case WM_CREATE: {
-        app.window = window; app.dpi = GetDpiForWindow(window); app.split = 225; app.bottom = 180; app.sort_direction = 1; app.sort_column = 1;
+        app.window = window; app.dpi = GetDpiForWindow(window);
+        app.split = (int)GetPrivateProfileIntW(L"UI",L"NetworkPane",225,app.ini);
+        app.bottom = (int)GetPrivateProfileIntW(L"UI",L"DetailsPane",180,app.ini);
+        if (app.split < 130 || app.split > 1800) app.split = 225;
+        if (app.bottom < 100 || app.bottom > 1200) app.bottom = 180;
+        app.sort_direction = GetPrivateProfileIntW(L"UI",L"SortDescending",0,app.ini) == 1 ? -1 : 1;
+        unsigned sort_column = GetPrivateProfileIntW(L"UI",L"SortColumn",1,app.ini);
+        app.sort_column = sort_column < 10 ? (int)sort_column : 1;
         app.toolbar = control(TOOLBARCLASSNAMEW,WS_TABSTOP|TBSTYLE_TOOLTIPS|TBSTYLE_FLAT|TBSTYLE_LIST|CCS_NORESIZE|CCS_NOPARENTALIGN|CCS_NODIVIDER,0);
         SendMessageW(app.toolbar,TB_BUTTONSTRUCTSIZE,sizeof(TBBUTTON),0);
-        const int ids[] = {ID_SCAN,ID_STOP,ID_REFRESH,ID_SINGLE,ID_MONITOR,ID_EXPORT_MENU};
-        TBBUTTON buttons[6] = {0}; for (int i = 0; i < 6; ++i) { buttons[i].iBitmap = I_IMAGENONE; buttons[i].idCommand = ids[i]; buttons[i].fsState = TBSTATE_ENABLED; buttons[i].fsStyle = (i == 4 ? BTNS_CHECK : i == 5 ? BTNS_DROPDOWN : BTNS_BUTTON)|BTNS_AUTOSIZE|BTNS_SHOWTEXT; buttons[i].iString = (INT_PTR)L" "; }
-        SendMessageW(app.toolbar,TB_ADDBUTTONSW,6,(LPARAM)buttons);
+        TBBUTTON buttons[ARRAYSIZE(toolbar_ids)] = {0}; for (size_t i = 0; i < ARRAYSIZE(toolbar_ids); ++i) { buttons[i].iBitmap = I_IMAGENONE; buttons[i].idCommand = toolbar_ids[i]; buttons[i].fsState = TBSTATE_ENABLED; buttons[i].fsStyle = (toolbar_ids[i] == ID_MONITOR ? BTNS_CHECK : toolbar_ids[i] == ID_EXPORT_MENU ? BTNS_DROPDOWN : BTNS_BUTTON)|BTNS_AUTOSIZE|BTNS_SHOWTEXT; buttons[i].iString = (INT_PTR)L" "; }
+        SendMessageW(app.toolbar,TB_ADDBUTTONSW,ARRAYSIZE(toolbar_ids),(LPARAM)buttons);
         app.filter = CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,0,0,0,0,window,(HMENU)ID_FILTER,GetModuleHandleW(NULL),NULL);
         SendMessageW(app.filter,EM_SETLIMITTEXT,127,0);
         app.summary = control(L"STATIC",SS_LEFT|SS_CENTERIMAGE,0);
@@ -949,13 +1581,31 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
         app.status = control(STATUSCLASSNAMEW,SBARS_SIZEGRIP,0); app.progress = control(PROGRESS_CLASSW,0,0);
         if (!app.toolbar || !app.summary || !app.tree || !app.list || !app.tabs || !app.detail || !app.status || !app.progress || !app.filter || !app.log_view || !app.statistics_view) return -1;
         app.images = status_images(); ListView_SetImageList(app.list,app.images,LVSIL_SMALL);
-        set_font(); localize(); enumerate(); if(!app.smoke && app.saved_count==1) load_profile_path(app.saved_profiles[0].path); SetTimer(window,1,50,NULL);
+        set_font(); localize(); enumerate();
+        if (app.topmost) SetWindowPos(window,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (!app.smoke && app.saved_count == 1) {
+            load_profile_path(app.saved_profiles[0].path);
+            uint64_t count;
+            app.startup_scan_pending = app.startup_scan && app.profile_path[0] && app.selected >= 0 &&
+                ranges_normalize(app.profile.ranges,&app.profile.range_count,&count) && count <= 4096 && app.profile.port_count <= 4096;
+        }
+        SetTimer(window,1,50,NULL);
         if (app.smoke) SetTimer(window,2,250,NULL);
         return 0;
     }
     case WM_SETTINGCHANGE: case WM_THEMECHANGED: case WM_SYSCOLORCHANGE:
         win_theme_set(win_theme_mode());if(app.window && app.toolbar){win_theme_apply(app.window,app.font);localize();}return 0;
     case WM_SIZE: layout(); return 0;
+    case WM_SYSCOMMAND:
+        if ((w & 0xFFF0) == SC_MINIMIZE && app.minimize_to_tray && !app.closing && tray_hide(window)) return 0;
+        break;
+    case WM_TRAY_ICON:
+        if (!app.in_tray || app.closing || HIWORD(l) != TRAY_ICON_ID) return 0;
+        switch (LOWORD(l)) {
+        case NIN_SELECT: case NIN_KEYSELECT: case WM_LBUTTONDBLCLK: tray_restore(window); break;
+        case WM_CONTEXTMENU: tray_menu(window); break;
+        }
+        return 0;
     case WM_DPICHANGED: {
         UINT old = app.dpi; app.dpi = HIWORD(w);
         for (int i = 0; i < 10; ++i) ListView_SetColumnWidth(app.list,i,MulDiv(ListView_GetColumnWidth(app.list,i),(int)app.dpi,(int)old));
@@ -985,8 +1635,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
         lan_host_t example = {0}; example.address = ipv4_address(0xc0a80101); example.online = true; example.has_mac = true;
         const uint8_t microsoft_mac[] = {0,0x50,0xf2,1,2,3}; memcpy(example.mac,microsoft_mac,6);
         memset(example.hostname,'n',253); example.hostname[253] = 0;
-        ipv4_range_t scope = {0xc0a80101,0xc0a801fe}; monitor_begin(&app.model,scope,0,true,100);
-        size_t index = monitor_observe(&app.model,&example,true,100); update_row(index); monitor_finish(&app.model,true,101); sync_log(false);
+        ipv4_range_t scope = {0xc0a80101,0xc0a801fe}; monitor_begin(&app.area->model,scope,0,true,100);
+        size_t index = monitor_observe(&app.area->model,&example,true,100); update_row(index); monitor_finish(&app.area->model,true,101); sync_log(false);
         wchar_t long_name[256]; ListView_GetItemText(app.list,0,2,long_name,256); if (wcslen(long_name) != 253) ExitProcess(29);
         if (!vendor_lookup(&app.vendors,microsoft_mac) || app.vendors.count < 1000) ExitProcess(10);
         SetWindowTextW(app.filter,L"192.168.1.1"); if (ListView_GetItemCount(app.list) != 1) ExitProcess(11);
@@ -994,24 +1644,24 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
         SetWindowTextW(app.filter,L""); if (ListView_GetItemCount(app.list) != 1) ExitProcess(13);
         ListView_SetItemState(app.list,0,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED); TabCtrl_SetCurSel(app.tabs,1); show_detail();
         if (TabCtrl_GetItemCount(app.tabs) != 7) ExitProcess(14);
-        monitor_begin(&app.model,scope,0,true,102); monitor_finish(&app.model,true,103);
-        monitor_begin(&app.model,scope,0,true,104); monitor_finish(&app.model,true,105); update_row(index);
-        if (app.hosts[index].online) ExitProcess(15);
-        monitor_begin(&app.model,scope,0,true,106); example.address = ipv4_address(0xc0a80102);
-        size_t fresh = monitor_observe(&app.model,&example,true,106); update_row(fresh); monitor_finish(&app.model,true,107); sync_log(false);
-        if (!app.hosts[fresh].new_device) ExitProcess(16);
-        monitor_acknowledge(&app.model,fresh); update_row(fresh); if (app.hosts[fresh].new_device) ExitProcess(17);
-        TabCtrl_SetCurSel(app.tabs,4); show_detail(); if (ListView_GetItemCount(app.log_view) != (int)app.model.log_count) ExitProcess(18);
+        monitor_begin(&app.area->model,scope,0,true,102); monitor_finish(&app.area->model,true,103);
+        monitor_begin(&app.area->model,scope,0,true,104); monitor_finish(&app.area->model,true,105); update_row(index);
+        if (app.area->hosts[index].online) ExitProcess(15);
+        monitor_begin(&app.area->model,scope,0,true,106); example.address = ipv4_address(0xc0a80102);
+        size_t fresh = monitor_observe(&app.area->model,&example,true,106); update_row(fresh); monitor_finish(&app.area->model,true,107); sync_log(false);
+        if (!app.area->hosts[fresh].new_device) ExitProcess(16);
+        monitor_acknowledge(&app.area->model,fresh); update_row(fresh); if (app.area->hosts[fresh].new_device) ExitProcess(17);
+        TabCtrl_SetCurSel(app.tabs,4); show_detail(); if (ListView_GetItemCount(app.log_view) != (int)app.area->model.log_count) ExitProcess(18);
         TabCtrl_SetCurSel(app.tabs,3); show_detail();
         TabCtrl_SetCurSel(app.tabs,5); show_detail();
-        statistics_t stats = statistics_compute(app.hosts,app.host_count,0); if (stats.online != 1 || stats.offline != 1) ExitProcess(22);
+        statistics_t stats = statistics_compute(app.area->hosts,app.area->host_count,0); if (stats.online != 1 || stats.offline != 1) ExitProcess(22);
         size_t detail_index = selected_host(); if (detail_index == SIZE_MAX) ExitProcess(31);
-        uint32_t detail_ip = ipv4_value(&app.hosts[detail_index].address), detail_interface = app.hosts[detail_index].interface_index;
-        if (!details_note_set(&app.details,detail_ip,detail_interface,"Session note")) ExitProcess(32);
+        uint32_t detail_ip = ipv4_value(&app.area->hosts[detail_index].address), detail_interface = app.area->hosts[detail_index].interface_index;
+        if (!details_note_set(&app.area->details,detail_ip,detail_interface,"Session note")) ExitProcess(32);
         TabCtrl_SetCurSel(app.tabs,0); show_detail(); wchar_t detail_text[4096]; GetWindowTextW(app.detail,detail_text,4096); if (!wcsstr(detail_text,L"Session note")) ExitProcess(33);
         ping_sample_t ping_sample = {0}; ping_sample.ip = detail_ip; ping_sample.interface_index = detail_interface; ping_sample.timestamp = 123; ping_sample.latency_ms = 7; ping_sample.received = true;
-        details_ping_add(&app.details,ping_sample); TabCtrl_SetCurSel(app.tabs,2); show_detail(); GetWindowTextW(app.detail,detail_text,4096); if (!wcsstr(detail_text,L"7 ms")) ExitProcess(34);
-        app.trace_target = detail_ip; app.trace_interface = detail_interface; app.trace_count = 1; app.trace[0] = ping_sample; app.trace[0].hop = 1; app.trace[0].reply_ip = detail_ip;
+        details_ping_add(&app.area->details,ping_sample); TabCtrl_SetCurSel(app.tabs,2); show_detail(); GetWindowTextW(app.detail,detail_text,4096); if (!wcsstr(detail_text,L"7 ms")) ExitProcess(34);
+        app.area->trace_target = detail_ip; app.area->trace_interface = detail_interface; app.area->trace_count = 1; app.area->trace[0] = ping_sample; app.area->trace[0].hop = 1; app.area->trace[0].reply_ip = detail_ip;
         TabCtrl_SetCurSel(app.tabs,6); show_detail(); GetWindowTextW(app.detail,detail_text,4096); if (!wcsstr(detail_text,L"7 ms") || !(GetWindowLongPtrW(app.detail,GWL_STYLE)&WS_VISIBLE)) ExitProcess(35);
         TabCtrl_SetCurSel(app.tabs,5); show_detail();
         if (!win_profile_ui_smoke(window)) ExitProcess(23);
@@ -1046,22 +1696,42 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
         if (app.preview) {
             reset_session();
             app.selected = app.interface_count ? 0 : -1; update_status();
-            ipv4_range_t range = {0xc0a80101,0xc0a801fe}; monitor_begin(&app.model,range,0,true,100);
+            ipv4_range_t range = {0xc0a80101,0xc0a801fe}; monitor_begin(&app.area->model,range,0,true,100);
             const char *names[] = {"gateway","workstation","nas"};
-            for (unsigned i = 0; i < 3; ++i) { lan_host_t sample = {0}; sample.address = ipv4_address(0xc0a80101+i*9); sample.online = i != 2; sample.has_mac = true; memcpy(sample.mac,microsoft_mac,6); sample.mac[5] += (uint8_t)i; snprintf(sample.hostname,256,"%s",names[i]); sample.first_seen = sample.last_seen = (uint64_t)time(NULL); sample.has_latency = sample.online; sample.latency_ms = i+1; sample.os_family = i == 1 ? OS_WINDOWS : OS_UNKNOWN; sample.os_confidence = i == 1 ? 65 : 0; size_t row = monitor_observe(&app.model,&sample,sample.online,(uint64_t)time(NULL)); update_row(row); }
+            for (unsigned i = 0; i < 3; ++i) { lan_host_t sample = {0}; sample.address = ipv4_address(0xc0a80101+i*9); sample.online = i != 2; sample.has_mac = true; memcpy(sample.mac,microsoft_mac,6); sample.mac[5] += (uint8_t)i; snprintf(sample.hostname,256,"%s",names[i]); sample.first_seen = sample.last_seen = (uint64_t)time(NULL); sample.has_latency = sample.online; sample.latency_ms = i+1; sample.os_family = i == 1 ? OS_WINDOWS : OS_UNKNOWN; sample.os_confidence = i == 1 ? 65 : 0; size_t row = monitor_observe(&app.area->model,&sample,sample.online,(uint64_t)time(NULL)); update_row(row); }
             SetWindowTextW(app.summary,tr(L"Preview — sample data, no network scan",L"Предпросмотр — демонстрационные данные, без сканирования"));
             app.scanning = true; app.started = GetTickCount64(); InterlockedExchange(&app.backend.cancel,0);
             update_status(); TabCtrl_SetCurSel(app.tabs,5); show_detail(); if (!preview_bitmap()) ExitProcess(28); app.scanning = false;
         }
         PostMessageW(window,WM_CLOSE,0,0);
-    } else { tools_tick(); export_tick(); drain_events(); monitoring_tick(); } return 0;
+    } else {
+        tools_tick(); export_tick(); manual_save_tick(); drain_events(); monitoring_tick();
+        if (app.startup_scan_pending && !app.closing && !app.history_pending && !app.history_loading) {
+            app.startup_scan_pending = false;
+            if (!app.history_blocked) begin_scan();
+        }
+    } return 0;
     case WM_COMMAND:
+        if (LOWORD(w) >= ID_OPTION_FIRST && LOWORD(w) < ID_OPTION_FIRST+ARRAYSIZE(preferences)) {
+            bool *setting = preferences[LOWORD(w)-ID_OPTION_FIRST].value;
+            *setting = !*setting;
+            if (setting == &app.topmost) SetWindowPos(window,app.topmost ? HWND_TOPMOST : HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if (setting == &app.show_offline || setting == &app.show_history) select_area(app.area);
+            create_menu(); save_settings();
+            return 0;
+        }
+        if (LOWORD(w) >= ID_MAC_FORMAT_FIRST && LOWORD(w) < ID_MAC_FORMAT_FIRST+MAC_FORMAT_COUNT) {
+            app.mac_format = (mac_format_t)(LOWORD(w)-ID_MAC_FORMAT_FIRST);
+            localize();
+            save_settings();
+            return 0;
+        }
         if (LOWORD(w) >= ID_INTERVAL_FIRST && LOWORD(w) < ID_INTERVAL_FIRST+5) {
-            app.monitor_interval = intervals[LOWORD(w)-ID_INTERVAL_FIRST]; app.profile.monitor_interval_sec = app.monitor_interval; app.next_monitor = GetTickCount64()+(ULONGLONG)app.monitor_interval*1000; localize(); return 0;
+            app.monitor_interval = intervals[LOWORD(w)-ID_INTERVAL_FIRST]; app.profile.monitor_interval_sec = app.monitor_interval; app.next_monitor = GetTickCount64()+(ULONGLONG)app.monitor_interval*1000; localize(); save_settings(); return 0;
         }
         if (LOWORD(w) == ID_FILTER && HIWORD(w) == EN_CHANGE) {
             GetWindowTextW(app.filter,app.filter_text,128); for (size_t i = 0; app.filter_text[i]; ++i) app.filter_text[i] = (wchar_t)towlower(app.filter_text[i]);
-            SendMessageW(app.list,WM_SETREDRAW,FALSE,0); ListView_DeleteAllItems(app.list); for (size_t i = 0; i < app.host_count; ++i) update_row(i);
+            SendMessageW(app.list,WM_SETREDRAW,FALSE,0); ListView_DeleteAllItems(app.list); for (size_t i = 0; i < app.area->host_count; ++i) update_row(i);
             ListView_SortItems(app.list,compare_rows,0); SendMessageW(app.list,WM_SETREDRAW,TRUE,0); InvalidateRect(app.list,NULL,FALSE); show_detail(); return 0;
         }
         switch (LOWORD(w)) {
@@ -1072,10 +1742,31 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
         case ID_REFRESH: enumerate(); break;
         case ID_THEME_SYSTEM: case ID_THEME_LIGHT: case ID_THEME_DARK:
             win_theme_set((win_theme_mode_t)(LOWORD(w)-ID_THEME_SYSTEM));win_theme_apply(app.window,app.font);localize();save_settings();break;
+        case ID_MINIMIZE_TO_TRAY:
+            app.minimize_to_tray = !app.minimize_to_tray;
+            create_menu();
+            save_settings();
+            break;
+        case ID_HIDE_TO_TRAY:
+            if (!app.closing && !tray_hide(window)) MessageBoxW(window,tr(L"Windows could not create the notification area icon.",L"Windows не удалось добавить значок в область уведомлений."),L"Look@LAN-ng",MB_OK | MB_ICONWARNING);
+            break;
+        case ID_TRAY_OPEN:
+            if (!app.closing && app.in_tray) tray_restore(window);
+            break;
+        case ID_TRAY_MONITOR:
+            if (!app.closing && tray_monitor_available()) {
+                if (app.area != &app.primary) {
+                    TreeView_SelectItem(app.tree,app.interface_items[app.selected]);
+                    select_area(&app.primary);
+                }
+                toggle_monitoring();
+            }
+            break;
         case ID_EN: app.system_language = false; app.russian = false; localize(); save_settings(); break;
         case ID_RU: app.system_language = false; app.russian = true; localize(); save_settings(); break;
         case ID_SYSTEM_LANGUAGE: app.system_language = true; app.russian = language_is_russian(L"system",GetUserDefaultUILanguage()); localize(); save_settings(); break;
         case ID_SINGLE: single_scan(false,false); break;
+        case ID_MANUAL_RANGE: manual_range_scan(); break;
         case ID_PORTS: single_scan(true,false); break;
         case ID_CUSTOM: single_scan(true,true); break;
         case ID_RESCAN: single_scan(true,false); break;
@@ -1084,14 +1775,34 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
         case ID_EXPORT_CSV: case ID_EXPORT_TXT: case ID_EXPORT_HTML: export_hosts((report_format_t)(LOWORD(w)-ID_EXPORT_CSV)); break;
         case ID_EXPORT_MENU: export_menu(); break;
         case ID_STATISTICS: TabCtrl_SetCurSel(app.tabs,5); show_detail(); break;
+        case ID_AUTOSIZE_COLUMNS:
+            for (int column = 0; column < 10; ++column) {
+                ListView_SetColumnWidth(app.list,column,LVSCW_AUTOSIZE);
+                int content = ListView_GetColumnWidth(app.list,column);
+                ListView_SetColumnWidth(app.list,column,LVSCW_AUTOSIZE_USEHEADER);
+                int header = ListView_GetColumnWidth(app.list,column);
+                int width = content > header ? content : header;
+                if (width > px(460)) width = px(460);
+                if (width < px(45)) width = px(45);
+                ListView_SetColumnWidth(app.list,column,width);
+            }
+            save_settings();
+            break;
         case ID_WEB: case ID_HTTPS: case ID_RDP: case ID_SMB: case ID_SSH: case ID_NOTES: case ID_COPY_IP: case ID_COPY_NAME: case ID_COPY_MAC: case ID_PROPERTIES: case ID_ACKNOWLEDGE: host_action(LOWORD(w)); break;
-        case ID_ABOUT: MessageBoxW(window,tr(L"Look@LAN-ng " APP_VERSION_W L"\nNative portable LAN scanner\nC17 / Win32\n" APP_COPYRIGHT_W,L"Look@LAN-ng " APP_VERSION_W L"\nПортативный сканер локальной сети\nC17 / Win32\n" APP_COPYRIGHT_W),L"Look@LAN-ng",MB_OK); break;
+        case ID_ABOUT: DialogBoxParamW(GetModuleHandleW(NULL),MAKEINTRESOURCEW(IDD_ABOUT),window,about_proc,0); break;
+        case ID_DEFAULT_PORTS: edit_default_ports(); break;
+        case ID_RESET_PORTS: set_default_ports(L""); if (!app.custom_profile) apply_default_ports(&app.profile); create_menu(); save_settings(); break;
         case ID_EXIT: PostMessageW(window,WM_CLOSE,0,0); break;
         } return 0;
     case WM_CONTEXTMENU: if ((HWND)w == app.list) { POINT point = {(short)LOWORD(l),(short)HIWORD(l)}; context_menu(point); return 0; } break;
     case WM_NOTIFY: {
         NMHDR *n = (NMHDR *)l;
-        if (n->hwndFrom == app.tree && n->code == TVN_SELCHANGINGW && !app.loading_tree && (app.scanning || app.monitoring || app.closing || app.history_job || app.history_pending)) return TRUE;
+        if (n->hwndFrom == app.tree && n->code == TVN_SELCHANGINGW && !app.loading_tree) {
+            int target = (int)((NMTREEVIEWW *)l)->itemNew.lParam;
+            bool manual = target <= -MANUAL_TREE_FIRST && target > -MANUAL_TREE_FIRST-MANUAL_LIMIT;
+            if (app.closing || app.monitoring || app.history_job || app.history_pending ||
+                (app.scanning && !manual && target != app.selected)) return TRUE;
+        }
         if (n->hwndFrom == app.toolbar && n->code == NM_CUSTOMDRAW) {
             NMCUSTOMDRAW *draw = (NMCUSTOMDRAW *)l;
             if (draw->dwDrawStage == CDDS_PREPAINT) {FillRect(draw->hdc,&draw->rc,win_theme_brush(THEME_PANEL));return CDRF_NOTIFYITEMDRAW;}
@@ -1105,8 +1816,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
                 if (enabled && ((draw->uItemState & (CDIS_HOT|CDIS_SELECTED|CDIS_CHECKED)) || (info.fsState & TBSTATE_CHECKED))) {
                     background = win_theme_dark()?win_theme_color(THEME_HOVER):RGB(220,234,241); HBRUSH highlight = CreateSolidBrush(background); FillRect(draw->hdc,&rectangle,highlight); DeleteObject(highlight);
                 }
-                const int icon_ids[] = {ID_SCAN,ID_STOP,ID_REFRESH,ID_SINGLE,ID_MONITOR,ID_EXPORT_MENU};
-                for (unsigned i = 0; i < 6; ++i) if (draw->dwItemSpec == (DWORD_PTR)icon_ids[i]) win_toolbar_icon(draw->hdc,rectangle.left+px(8),rectangle.top+(rectangle.bottom-rectangle.top-px(20))/2,px(20),i,enabled,background);
+                for (unsigned i = 0; i < ARRAYSIZE(toolbar_ids); ++i) if (draw->dwItemSpec == (DWORD_PTR)toolbar_ids[i]) win_toolbar_icon(draw->hdc,rectangle.left+px(8),rectangle.top+(rectangle.bottom-rectangle.top-px(20))/2,px(20),i,enabled,background);
                 SelectObject(draw->hdc,app.font); SetBkMode(draw->hdc,TRANSPARENT);
                 SetTextColor(draw->hdc,enabled ? win_theme_color(THEME_TEXT) : win_theme_color(THEME_MUTED));
                 rectangle.left += px(34); rectangle.right -= px(draw->dwItemSpec == ID_EXPORT_MENU ? 24 : 10);
@@ -1117,19 +1827,23 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
             }
         }
         if (n->hwndFrom == app.toolbar && n->code == TBN_DROPDOWN && ((NMTOOLBARW *)l)->iItem == ID_EXPORT_MENU) { export_menu(); return TBDDRET_DEFAULT; }
-        if (n->hwndFrom == app.tree && n->code == TVN_SELCHANGEDW && !app.scanning && !app.monitoring) {
+        if (n->hwndFrom == app.tree && n->code == TVN_SELCHANGEDW && !app.monitoring) {
             if (app.loading_tree) return 0;
             NMTREEVIEWW *selection = (NMTREEVIEWW *)l;
             int selected = selection->itemNew.hItem ? (int)selection->itemNew.lParam : -1;
+            if (selected <= -MANUAL_TREE_FIRST && (size_t)(-selected-MANUAL_TREE_FIRST) < app.manual_count) {
+                select_area(app.manual[-selected-MANUAL_TREE_FIRST]);
+                return 0;
+            }
             if (selected <= -2) {
                 if (selected >= -33 && (size_t)(-selected-2) < app.saved_count) load_profile_path(app.saved_profiles[-selected-2].path);
-                else { app.loading_tree = true; TreeView_SelectItem(app.tree,app.selected >= 0 ? app.interface_items[app.selected] : NULL); app.loading_tree = false; }
+                else { app.loading_tree = true; TreeView_SelectItem(app.tree,app.area != &app.primary ? app.area->item : app.selected >= 0 ? app.interface_items[app.selected] : NULL); app.loading_tree = false; }
                 return 0;
             }
             if (selected >= 0 && (size_t)selected >= app.interface_count) selected = -1;
             if (selected != app.selected) {
                 history_save();reset_session(); app.selected = selected; app.profile_path[0]=0;bind_profile_interface(); update_summary(); update_status(); show_detail();
-            }
+            } else if (app.area != &app.primary) select_area(&app.primary);
         }
         if (n->hwndFrom == app.list && (n->code == LVN_ITEMCHANGED || n->code == NM_DBLCLK)) show_detail();
         if (n->hwndFrom == app.tabs && n->code == TCN_SELCHANGE) show_detail();
@@ -1146,7 +1860,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
     case WM_LBUTTONUP: app.drag = 0; ReleaseCapture(); return 0;
     case WM_DRAWITEM: if (((DRAWITEMSTRUCT *)l)->hwndItem == app.statistics_view) { paint_statistics((DRAWITEMSTRUCT *)l); return TRUE; } break;
     case WM_CLOSE: if (app.closing) return 0; app.closing = true; app.monitoring = false; win_tools_cancel(app.tools_job); win_backend_shutdown(&app.backend); win_export_cancel(app.export_job); update_status(); if (!app.tools_job && !app.export_job && history_close_ready() && win_backend_release(&app.backend)) DestroyWindow(window); return 0;
-    case WM_DESTROY: {HMENU menu=GetMenu(window);SetMenu(window,NULL);win_theme_destroy_menu(menu);} save_settings(); KillTimer(window,1); if (app.font) DeleteObject(app.font); if (app.images) ImageList_Destroy(app.images); PostQuitMessage(0); return 0;
+    case WM_DESTROY: if (app.in_tray) tray_remove(window); {HMENU menu=GetMenu(window);SetMenu(window,NULL);win_theme_destroy_menu(menu);} save_settings(); KillTimer(window,1); if (app.font) DeleteObject(app.font); if (app.images) ImageList_Destroy(app.images); for(size_t i=0;i<app.manual_count;++i) free_manual(app.manual[i]); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(window,message,w,l);
 }
@@ -1158,6 +1872,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
     app.preview = wcsstr(command,L"--smoke-preview") != NULL;
     app.smoke = wcsstr(command,L"--smoke-test") != NULL || app.smoke_close_scan || app.smoke_close_tools || app.smoke_dpi || app.preview;
     settings_path(); wchar_t language[8]; GetPrivateProfileStringW(L"UI",L"Language",L"",language,8,app.ini);
+    app.persistent = !wcscmp(language,L"system") || !wcscmp(language,L"ru") || !wcscmp(language,L"en");
+    unsigned mac_format = GetPrivateProfileIntW(L"UI",L"MacFormat",MAC_COLONS,app.ini);
+    app.mac_format = mac_format < MAC_FORMAT_COUNT ? (mac_format_t)mac_format : MAC_COLONS;
+    app.minimize_to_tray = GetPrivateProfileIntW(L"UI",L"MinimizeToTray",0,app.ini) == 1;
+    for (unsigned i = 0; i < ARRAYSIZE(preferences); ++i) *preferences[i].value = GetPrivateProfileIntW(L"UI",preferences[i].key,preferences[i].initial,app.ini) == 1;
+    app.taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     wchar_t theme[16];GetPrivateProfileStringW(L"UI",L"Theme",L"system",theme,16,app.ini);win_theme_set(!wcscmp(theme,L"dark")?WIN_THEME_DARK:!wcscmp(theme,L"light")?WIN_THEME_LIGHT:WIN_THEME_SYSTEM);
     app.system_language = wcscmp(language,L"ru") != 0 && wcscmp(language,L"en") != 0;
     app.russian = language_is_russian(language,GetUserDefaultUILanguage());
@@ -1165,8 +1885,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
     app.monitor_interval = 30;
     unsigned saved_interval = GetPrivateProfileIntW(L"UI",L"MonitorInterval",30,app.ini);
     for (unsigned i = 0; i < 5; ++i) if (intervals[i] == saved_interval) app.monitor_interval = saved_interval;
-    profile_defaults(&app.profile); app.profile.monitor_interval_sec = app.monitor_interval;
-    monitor_init(&app.model,app.hosts,&app.host_count,HOST_CAPACITY,app.log,LOG_CAPACITY);
+    wchar_t default_ports[2048];
+    GetPrivateProfileStringW(L"Scan",L"DefaultPorts",L"",default_ports,ARRAYSIZE(default_ports),app.ini);
+    set_default_ports(default_ports);
+    profile_defaults(&app.profile); apply_default_ports(&app.profile); app.profile.monitor_interval_sec = app.monitor_interval;
+    app.area = &app.primary;
+    app.primary.hosts = primary_hosts;
+    monitor_init(&app.primary.model,primary_hosts,&app.primary.host_count,HOST_CAPACITY,primary_log,LOG_CAPACITY);
     WSADATA data; if (WSAStartup(MAKEWORD(2,2),&data)) return 1;
     if (!win_backend_init(&app.backend)) return 2;
     HRSRC vendor_resource = FindResourceW(instance,MAKEINTRESOURCEW(2),RT_RCDATA);

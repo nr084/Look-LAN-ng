@@ -21,6 +21,12 @@ static uint64_t monotonic_seconds(void){struct timespec t;clock_gettime(CLOCK_MO
 static uint64_t monotonic_ms(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000+(uint64_t)t.tv_nsec/1000000;}
 const char *desktop_tr(const desktop_app_t *a,const char *en,const char *ru){return a->russian ? ru : en;}
 static bool ru_system(const char *language){return language && language[0]=='r' && language[1]=='u' && (language[2]=='_' || language[2]=='-' || language[2]==0);}
+static int read_preference(FILE *file,unsigned *value){
+    char line[32],extra;
+    if(!fgets(line,sizeof(line),file))return ferror(file) ? -1 : 0;
+    if(!strchr(line,'\n') && !feof(file))return -1;
+    return sscanf(line,"%u %c",value,&extra)==1 && *value<=2 ? 1 : -1;
+}
 void desktop_language(desktop_app_t *a,unsigned language,const char *system){
     a->language=language<=2 ? language : 0; a->russian=a->language==2 || (!a->language && ru_system(system));
     if(a->persistent && a->settings[0] && !a->settings_blocked){
@@ -41,13 +47,26 @@ bool desktop_init(desktop_app_t *a,const char *system){
     ssize_t length=readlink("/proc/self/exe",base,sizeof(base)-1);if(length>0){base[length]=0;char *slash=strrchr(base,'/');if(slash)*slash=0;}
 #endif
     if(base[0] && strlen(base)+32<sizeof(a->settings)){snprintf(a->settings,sizeof(a->settings),"%s/Look@LAN-ng.ini",base);snprintf(a->profiles_directory,sizeof(a->profiles_directory),"%s/profiles",base);}
-    FILE *f=a->settings[0] ? fopen(a->settings,"r") : NULL;unsigned language=0;if(!f && a->settings[0] && errno!=ENOENT)a->settings_blocked=true;if(f){if(fscanf(f,"%u",&language)!=1 || language>2){language=0;a->settings_blocked=true;}unsigned theme=0;int read=fscanf(f,"%u",&theme);if(read==1 && theme<=2)a->theme=theme;else if(read!=EOF)a->settings_blocked=true;fclose(f);}
+    FILE *f=a->settings[0] ? fopen(a->settings,"r") : NULL;
+    unsigned language=0;
+    if(!f && a->settings[0] && errno!=ENOENT)a->settings_blocked=true;
+    if(f){
+        unsigned value;
+        if(read_preference(f,&value)!=1)a->settings_blocked=true;
+        else{
+            language=value;
+            int theme=read_preference(f,&value);
+            if(theme==1)a->theme=value;
+            else if(theme<0)a->settings_blocked=true;
+        }
+        fclose(f);
+    }
     a->auto_profile=true;
     a->language=language;a->russian=language==2 || (!language && ru_system(system));return desktop_refresh(a);
 }
 static void history_save(desktop_app_t *a){
     if(!a->persistent || !a->history_path[0] || a->history_pending || a->history_job || a->history_blocked || !a->history_dirty)return;
-    a->history_job=history_store_start(a->history_path,&a->profile,&a->monitor,false,0);a->history_loading=false;if(a->history_job){a->history_dirty=false;a->history_due=monotonic_seconds()+5;}
+    a->history_job=history_store_start(a->history_path,&a->profile,&a->monitor,false,0);a->history_loading=false;if(a->history_job){snprintf(a->history_job_path,sizeof(a->history_job_path),"%s",a->history_path);a->history_dirty=false;a->history_due=monotonic_seconds()+5;}
 }
 static void history_attach(desktop_app_t *a){
     a->history_path[0]=0;a->history_blocked=false;a->history_dirty=false;
@@ -57,12 +76,12 @@ static void history_attach(desktop_app_t *a){
 static bool history_tick(desktop_app_t *a){
     bool changed=false;
     if(a->history_job && history_store_done(a->history_job)){
-        bool ok=history_store_success(a->history_job);
-        if(ok && a->history_loading){history_store_apply(a->history_job,&a->monitor);memset(a->row_dirty,1,sizeof(a->row_dirty));changed=true;}
-        if(!ok){a->history_blocked=true;snprintf(a->error,sizeof(a->error),"%s",desktop_tr(a,"History read/write failed; existing data preserved, automatic writes disabled","Ошибка чтения/записи истории; файл сохранён, автоматическая запись отключена"));changed=true;}
+        bool ok=history_store_success(a->history_job),same_profile=!strcmp(a->history_job_path,a->history_path);
+        if(ok && a->history_loading && same_profile){history_store_apply(a->history_job,&a->monitor);memset(a->row_dirty,1,sizeof(a->row_dirty));changed=true;}
+        if(!ok){if(same_profile)a->history_blocked=true;snprintf(a->error,sizeof(a->error),"%s",same_profile ? desktop_tr(a,"History read/write failed; automatic writes disabled for this profile","Ошибка истории; автоматическая запись для этого профиля отключена") : desktop_tr(a,"Could not save the previous profile's history","Не удалось сохранить историю предыдущего профиля"));changed=true;}
         history_store_free(a->history_job);a->history_job=NULL;a->history_loading=false;
     }
-    if(!a->history_job && a->history_pending){a->history_job=history_store_start(a->history_path,&a->profile,&a->monitor,true,a->interfaces[a->selected].index);a->history_loading=a->history_job!=NULL;a->history_pending=false;if(!a->history_job)a->history_blocked=true;}
+    if(!a->history_job && a->history_pending){a->history_job=history_store_start(a->history_path,&a->profile,&a->monitor,true,a->interfaces[a->selected].index);a->history_loading=a->history_job!=NULL;a->history_pending=false;if(a->history_job)snprintf(a->history_job_path,sizeof(a->history_job_path),"%s",a->history_path);else a->history_blocked=true;}
     if(!a->scanning && !a->closing && monotonic_seconds()>=a->history_due)history_save(a);
     return changed;
 }
@@ -148,6 +167,15 @@ bool desktop_profile_save(desktop_app_t *a,const char *path){
     if(!*name || !strcmp(name,".") || !strcmp(name,"..") || strlen(a->profiles_directory)+strlen(name)+2>=sizeof(a->io_profile_path) || !make_directory(a->profiles_directory))return false;
     snprintf(a->io_profile_path,sizeof(a->io_profile_path),"%s/%s",a->profiles_directory,name);
     if(a->history_blocked && !strcmp(a->profile_path,a->io_profile_path)){snprintf(a->error,sizeof(a->error),"%s",desktop_tr(a,"History unavailable; save as a different profile","История недоступна; сохраните под другим именем профиля"));return false;}
+    if(strcmp(a->profile_path,a->io_profile_path)){
+        char sidecar[4096];
+        int length=snprintf(sidecar,sizeof(sidecar),"%s.lanhistory",a->io_profile_path);
+        struct stat existing;
+        if(length<0 || (size_t)length>=sizeof(sidecar) || lstat(sidecar,&existing)==0 || errno!=ENOENT){
+            snprintf(a->error,sizeof(a->error),"%s",desktop_tr(a,"Choose a new profile name to preserve existing history","Выберите новое имя профиля, чтобы сохранить существующую историю"));
+            return false;
+        }
+    }
     a->io=desktop_io_start(DESKTOP_SAVE_PROFILE,a->io_profile_path,&a->profile,NULL,0,&a->vendors,REPORT_CSV,a->russian,NULL);return a->io!=NULL;
 }
 bool desktop_reload_profiles(desktop_app_t *a){if(a->io || !a->profiles_directory[0])return false;a->io=desktop_io_start(DESKTOP_LIST_PROFILES,a->profiles_directory,&a->profile,NULL,0,&a->vendors,REPORT_CSV,a->russian,NULL);return a->io!=NULL;}

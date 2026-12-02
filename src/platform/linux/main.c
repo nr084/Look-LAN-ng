@@ -135,7 +135,12 @@ int main(int argc,char **argv){
     if(argc>1 && !strcmp(argv[1],"--smoke-test"))return desktop_smoke(system_language);
     gtk_init(&argc,&argv);if(!desktop_init(&app,system_language))return 1;
     window=gtk_window_new(GTK_WINDOW_TOPLEVEL);gtk_window_set_title(GTK_WINDOW(window),"Look@LAN-ng " APP_VERSION);gtk_window_set_default_size(GTK_WINDOW(window),1120,720);
-    char *program_directory=g_path_get_dirname(argv[0]);char *icon_path=g_build_filename(program_directory,"LookLAN.png",NULL);gtk_window_set_icon_from_file(GTK_WINDOW(window),icon_path,NULL);g_free(icon_path);g_free(program_directory);
+    extern const unsigned char desktop_icon[];
+    extern const size_t desktop_icon_size;
+    GInputStream *icon_stream = g_memory_input_stream_new_from_data(desktop_icon,(gssize)desktop_icon_size,NULL);
+    GdkPixbuf *icon = gdk_pixbuf_new_from_stream(icon_stream,NULL,NULL);
+    if (icon) { gtk_window_set_icon(GTK_WINDOW(window),icon); g_object_unref(icon); }
+    g_object_unref(icon_stream);
     GtkWidget *box=gtk_box_new(GTK_ORIENTATION_VERTICAL,8);gtk_container_set_border_width(GTK_CONTAINER(box),12);gtk_container_add(GTK_CONTAINER(window),box);
     GtkWidget *menu=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8);gtk_box_pack_start(GTK_BOX(box),menu,FALSE,FALSE,0);
     GtkWidget *menubar=gtk_menu_bar_new(),*submenus[3];for(unsigned i=0;i<3;++i){menu_groups[i]=gtk_menu_item_new_with_label("");submenus[i]=gtk_menu_new();gtk_menu_item_set_submenu(GTK_MENU_ITEM(menu_groups[i]),submenus[i]);gtk_menu_shell_append(GTK_MENU_SHELL(menubar),menu_groups[i]);}gtk_box_pack_start(GTK_BOX(menu),menubar,TRUE,TRUE,0);

@@ -11,3 +11,6 @@ profiles/
 
 # Markdown files stay local
 *.[mM][dD]
+
+# Public bilingual project description
+!/README.md

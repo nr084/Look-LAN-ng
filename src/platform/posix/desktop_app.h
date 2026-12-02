@@ -23,7 +23,7 @@ typedef struct {
     bool row_dirty[DESKTOP_HOSTS];
     char settings[4096],error[256];
     bool backend_closed,persistent,auto_profile,history_dirty,history_loading,history_pending,history_blocked;
-    char profile_path[4096],io_profile_path[4096],history_path[4096];history_store_t *history_job;uint64_t history_due;
+    char profile_path[4096],io_profile_path[4096],history_path[4096],history_job_path[4096];history_store_t *history_job;uint64_t history_due;
 } desktop_app_t;
 bool desktop_init(desktop_app_t *app,const char *system_language);
 void desktop_language(desktop_app_t *app,unsigned language,const char *system_language);

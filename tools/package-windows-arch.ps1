@@ -41,7 +41,7 @@ try {
         elseif ($process.ExitCode -ne 0) { throw "Packed $argument failed: $($process.ExitCode)" }
         else { $smokes[$argument]='passed' }
     }
-    $destination=Join-Path $output 'Look@LAN-ng.exe'
+    $destination=Join-Path $output "Look@LAN-ng-$Architecture.exe"
     Copy-Item -LiteralPath $packed -Destination $destination -Force
     [ordered]@{
         version=$version;architecture=$Architecture;copyright=(Get-Item $exe).VersionInfo.LegalCopyright

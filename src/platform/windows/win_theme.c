@@ -71,8 +71,66 @@ void win_theme_menu_edge(HWND window,HDC target){
     if(edge.bottom<edge.top)edge.bottom=edge.top+scale(window,2);HDC dc=target?target:GetWindowDC(window);if(dc){FillRect(dc,&edge,win_theme_brush(THEME_PANEL));if(!target)ReleaseDC(window,dc);}
 }
 typedef struct {MSAAMENUINFO accessible;bool bar,separator,submenu;wchar_t label[256];} menu_item_t;
+static HWND menu_owner;
+static bool painting_popup_arrows;
+static const char themed_menu_tag=0;
+enum { WM_ATTACH_DARK_POPUP = WM_APP + 81 };
+static void paint_popup_arrows(HWND popup) {
+    wchar_t class_name[16];
+    if (!IsWindowVisible(popup) || !GetClassNameW(popup,class_name,ARRAYSIZE(class_name)) || wcscmp(class_name,L"#32768")) return;
+    MENUBARINFO bar={sizeof(bar)};
+    RECT bounds;
+    if (!GetMenuBarInfo(popup,OBJID_CLIENT,0,&bar) || !bar.hMenu || !GetWindowRect(popup,&bounds)) return;
+    MENUINFO menu={sizeof(menu)};
+    menu.fMask=MIM_MENUDATA;
+    if (!GetMenuInfo(bar.hMenu,&menu) || menu.dwMenuData!=(ULONG_PTR)&themed_menu_tag) return;
+    HDC dc=GetWindowDC(popup);
+    if (!dc) return;
+    HGDIOBJ original=SelectObject(dc,GetStockObject(DC_PEN));
+    for (int i=0;i<GetMenuItemCount(bar.hMenu);++i) {
+        MENUITEMINFOW info={sizeof(info)};
+        info.fMask=MIIM_FTYPE|MIIM_DATA|MIIM_STATE|MIIM_SUBMENU;
+        if (!GetMenuItemInfoW(bar.hMenu,(UINT)i,TRUE,&info) || !info.hSubMenu || !(info.fType&MFT_OWNERDRAW) || !info.dwItemData) continue;
+        const menu_item_t *item=(const menu_item_t *)info.dwItemData;
+        RECT row;
+        if (item->accessible.dwMSAASignature!=MSAA_MENU_SIG || !GetMenuItemRect(NULL,bar.hMenu,(UINT)i,&row)) continue;
+        OffsetRect(&row,-bounds.left,-bounds.top);
+        if (row.bottom<=row.top || row.right-row.left<scale(popup,24)) continue;
+        row.left=row.right-scale(popup,21);
+        bool disabled=(info.fState&MFS_DISABLED)!=0;
+        FillRect(dc,&row,win_theme_brush((info.fState&MFS_HILITE)?THEME_HOVER:THEME_PANEL));
+        int x=row.right-scale(popup,11), y=(row.top+row.bottom)/2;
+        int dx=scale(popup,3), dy=scale(popup,4);
+        POINT arrow[]={{x-dx,y-dy},{x+dx,y},{x-dx,y+dy}};
+        SetDCPenColor(dc,win_theme_color(disabled?THEME_MUTED:THEME_TEXT));
+        Polyline(dc,arrow,ARRAYSIZE(arrow));
+    }
+    SelectObject(dc,original);
+    ReleaseDC(popup,dc);
+}
+static LRESULT CALLBACK popup_subclass(HWND popup,UINT message,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR data) {
+    (void)data;
+    if (message==WM_NCDESTROY) { RemoveWindowSubclass(popup,popup_subclass,id); return DefSubclassProc(popup,message,w,l); }
+    LRESULT result=DefSubclassProc(popup,message,w,l);
+    if (dark && !painting_popup_arrows && (message==WM_PAINT || message==WM_NCPAINT || message==WM_SHOWWINDOW ||
+        message==WM_MOUSEMOVE || message==WM_KEYDOWN || message==WM_TIMER)) {
+        painting_popup_arrows=true;
+        paint_popup_arrows(popup);
+        painting_popup_arrows=false;
+    }
+    return result;
+}
+static BOOL CALLBACK style_popup(HWND popup,LPARAM unused) {
+    (void)unused;
+    wchar_t name[16];
+    if (GetClassNameW(popup,name,ARRAYSIZE(name)) && !wcscmp(name,L"#32768")) {
+        SetWindowSubclass(popup,popup_subclass,1,0);
+        paint_popup_arrows(popup);
+    }
+    return TRUE;
+}
 void win_theme_menu(HMENU menu,bool bar){
-    if(!dark)return;MENUINFO background={sizeof(background)};background.fMask=MIM_BACKGROUND;background.hbrBack=win_theme_brush(THEME_PANEL);SetMenuInfo(menu,&background);
+    if(!dark)return;MENUINFO background={sizeof(background)};background.fMask=MIM_BACKGROUND|MIM_MENUDATA;background.hbrBack=win_theme_brush(THEME_PANEL);background.dwMenuData=(ULONG_PTR)&themed_menu_tag;SetMenuInfo(menu,&background);
     for(int i=0;i<GetMenuItemCount(menu);++i){MENUITEMINFOW item={sizeof(item)};item.fMask=MIIM_FTYPE|MIIM_SUBMENU|MIIM_DATA;GetMenuItemInfoW(menu,(UINT)i,TRUE,&item);if(item.hSubMenu)win_theme_menu(item.hSubMenu,false);if(item.fType&MFT_OWNERDRAW)continue;
         menu_item_t *data=calloc(1,sizeof(*data));if(!data)continue;GetMenuStringW(menu,(UINT)i,data->label,256,MF_BYPOSITION);data->bar=bar;data->separator=(item.fType&MFT_SEPARATOR)!=0;data->submenu=item.hSubMenu!=NULL;data->accessible.dwMSAASignature=MSAA_MENU_SIG;data->accessible.cchWText=(DWORD)wcslen(data->label);data->accessible.pszWText=data->label;
         item.fMask=MIIM_FTYPE|MIIM_DATA;item.fType|=MFT_OWNERDRAW;item.dwItemData=(ULONG_PTR)data;if(!SetMenuItemInfoW(menu,(UINT)i,TRUE,&item))free(data);
@@ -81,6 +139,14 @@ void win_theme_menu(HMENU menu,bool bar){
 static void free_menu_data(HMENU menu){for(int i=0;i<GetMenuItemCount(menu);++i){MENUITEMINFOW info={sizeof(info)};info.fMask=MIIM_DATA|MIIM_SUBMENU|MIIM_FTYPE;if(!GetMenuItemInfoW(menu,(UINT)i,TRUE,&info))continue;if(info.hSubMenu)free_menu_data(info.hSubMenu);if((info.fType&MFT_OWNERDRAW) && info.dwItemData){menu_item_t *data=(menu_item_t *)info.dwItemData;if(data->accessible.dwMSAASignature==MSAA_MENU_SIG)free(data);}}}
 void win_theme_destroy_menu(HMENU menu){if(menu){free_menu_data(menu);DestroyMenu(menu);}}
 bool win_theme_message(HWND window,UINT message,WPARAM w,LPARAM l,LRESULT *result){
+    if(message==WM_ENTERMENULOOP && dark) menu_owner=window;
+    if(message==WM_INITMENUPOPUP && dark && menu_owner==window) PostMessageW(window,WM_ATTACH_DARK_POPUP,0,0);
+    if(message==WM_EXITMENULOOP && menu_owner==window) menu_owner=NULL;
+    if(message==WM_ATTACH_DARK_POPUP) {
+        if (dark && menu_owner==window) EnumThreadWindows(GetCurrentThreadId(),style_popup,0);
+        *result=0;
+        return true;
+    }
     if(GetMenu(window) && (message==WM_NCPAINT || message==WM_NCACTIVATE || (message==WM_PRINT && (l&PRF_NONCLIENT)))){
         int saved=message==WM_PRINT?SaveDC((HDC)w):0;*result=DefWindowProcW(window,message,w,l);if(saved)RestoreDC((HDC)w,saved);win_theme_menu_edge(window,message==WM_PRINT?(HDC)w:NULL);return true;
     }
@@ -92,10 +158,10 @@ bool win_theme_message(HWND window,UINT message,WPARAM w,LPARAM l,LRESULT *resul
     if(message==WM_MEASUREITEM && ((MEASUREITEMSTRUCT *)l)->CtlType==ODT_MENU){MEASUREITEMSTRUCT *m=(MEASUREITEMSTRUCT *)l;menu_item_t *item=(menu_item_t *)m->itemData;if(!item || item->accessible.dwMSAASignature!=MSAA_MENU_SIG)return false;HDC dc=GetDC(window);HGDIOBJ old=SelectObject(dc,ui_font?ui_font:GetStockObject(DEFAULT_GUI_FONT));SIZE size;GetTextExtentPoint32W(dc,item->label,(int)wcslen(item->label),&size);SelectObject(dc,old);ReleaseDC(window,dc);m->itemWidth=(UINT)(size.cx+scale(window,item->bar?14:56));m->itemHeight=(UINT)(item->separator?scale(window,8):size.cy+scale(window,10));*result=TRUE;return true;}
     if(message==WM_DRAWITEM && ((DRAWITEMSTRUCT *)l)->CtlType==ODT_MENU){DRAWITEMSTRUCT *d=(DRAWITEMSTRUCT *)l;menu_item_t *item=(menu_item_t *)d->itemData;if(!item || item->accessible.dwMSAASignature!=MSAA_MENU_SIG)return false;bool selected=(d->itemState&ODS_SELECTED)!=0;FillRect(d->hDC,&d->rcItem,win_theme_brush(selected?THEME_HOVER:THEME_PANEL));RECT r=d->rcItem;
         if(item->separator){r.left+=8;r.right-=8;r.top=(r.top+r.bottom)/2;r.bottom=r.top+1;FillRect(d->hDC,&r,win_theme_brush(THEME_BORDER));}
-        else{HGDIOBJ old=SelectObject(d->hDC,ui_font?ui_font:GetStockObject(DEFAULT_GUI_FONT));SetTextColor(d->hDC,win_theme_color((d->itemState&(ODS_GRAYED|ODS_DISABLED))?THEME_MUTED:THEME_TEXT));wchar_t label[256];wcscpy_s(label,256,item->label);wchar_t *shortcut=wcschr(label,L'\t');if(shortcut)*shortcut++=0;r.left+=scale(window,item->bar?7:28);r.right-=scale(window,item->bar?7:24);UINT flags=(d->itemState&ODS_NOACCEL)?DT_HIDEPREFIX:0;text(d->hDC,label,&r,DT_LEFT|flags);if(shortcut)text(d->hDC,shortcut,&r,DT_RIGHT|DT_NOPREFIX);if(d->itemState&ODS_CHECKED){RECT mark=d->rcItem;mark.right=mark.left+scale(window,24);text(d->hDC,L"✓",&mark,DT_CENTER);}if(item->submenu && !item->bar){RECT arrow=d->rcItem;arrow.left=arrow.right-scale(window,20);text(d->hDC,L"›",&arrow,DT_CENTER);}SelectObject(d->hDC,old);}
+        else{HGDIOBJ old=SelectObject(d->hDC,ui_font?ui_font:GetStockObject(DEFAULT_GUI_FONT));SetTextColor(d->hDC,win_theme_color((d->itemState&(ODS_GRAYED|ODS_DISABLED))?THEME_MUTED:THEME_TEXT));wchar_t label[256];wcscpy_s(label,256,item->label);wchar_t *shortcut=wcschr(label,L'\t');if(shortcut)*shortcut++=0;r.left+=scale(window,item->bar?7:28);r.right-=scale(window,item->bar?7:24);UINT flags=(d->itemState&ODS_NOACCEL)?DT_HIDEPREFIX:0;text(d->hDC,label,&r,DT_LEFT|flags);if(shortcut)text(d->hDC,shortcut,&r,DT_RIGHT|DT_NOPREFIX);if(d->itemState&ODS_CHECKED){RECT mark=d->rcItem;mark.right=mark.left+scale(window,24);text(d->hDC,L"✓",&mark,DT_CENTER);}SelectObject(d->hDC,old);}
         *result=TRUE;return true;
     }
     if(message==WM_MENUCHAR){HMENU menu=(HMENU)l;wchar_t key=(wchar_t)LOWORD(w);CharUpperBuffW(&key,1);for(int i=0;i<GetMenuItemCount(menu);++i){MENUITEMINFOW info={sizeof(info)};info.fMask=MIIM_DATA|MIIM_FTYPE|MIIM_STATE;GetMenuItemInfoW(menu,(UINT)i,TRUE,&info);if(!(info.fType&MFT_OWNERDRAW) || !info.dwItemData || (info.fState&(MFS_DISABLED|MFS_GRAYED)))continue;menu_item_t *item=(menu_item_t *)info.dwItemData;for(const wchar_t *s=item->label;*s;++s)if(*s==L'&' && s[1] && s[1]!=L'&'){wchar_t c=s[1];CharUpperBuffW(&c,1);if(c==key){*result=MAKELRESULT(i,MNC_EXECUTE);return true;}}}}
     return false;
 }
-void win_theme_cleanup(void){for(unsigned i=0;i<7;++i)if(brushes[i]){DeleteObject(brushes[i]);brushes[i]=NULL;}ui_font=NULL;}
+void win_theme_cleanup(void){menu_owner=NULL;for(unsigned i=0;i<7;++i)if(brushes[i]){DeleteObject(brushes[i]);brushes[i]=NULL;}ui_font=NULL;}

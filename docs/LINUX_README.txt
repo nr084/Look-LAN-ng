@@ -1,5 +1,5 @@
-Look@LAN-ng 1.4.0 — Linux x64
-© nr084, build year / год сборки
+Look@LAN-ng @APP_VERSION@ — Linux x64
+© nr084, @APP_BUILD_YEAR@
 
 RU: Распакуйте ZIP и запустите ./LookLAN.sh в графической сессии с GTK 3.
 Права root и установка приложения не нужны. Если распаковщик потерял execute

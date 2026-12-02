@@ -118,9 +118,13 @@ def main():
             linux_exe=work/'Look@LAN-ng';linux_packing=trial_pack(upx,linux_raw,linux_exe,verify=not args.development)
             if not linux_packing['applied']:shutil.copyfile(linux_raw,linux_exe)
             launch=work/'LookLAN.sh';launch.write_text('#!/bin/sh\nlooklan_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"\nexec "$looklan_dir/Look@LAN-ng" "$@"\n',encoding='utf-8',newline='\n')
-            linux_version=re.search(r'^#define APP_VERSION \"([^\"]+)\"', (ROOT/'build/linux-x64/generated/desktop/build_info.h').read_text(),re.M).group(1)
-            linux_readme=ROOT/'docs/LINUX_README.txt' if '-' not in linux_version else readme
-            zip_path=ROOT/'dist'/f'look@lan-ng-linux-x64-{linux_version}.zip';write_zip(zip_path,[('Look@LAN-ng',linux_exe,0o100755),('LookLAN.sh',launch,0o100755),('LookLAN.png',ROOT/'src/resources/assets/app.png',0o100644),('README.txt',linux_readme,0o100644)])
+            build_info=(ROOT/'build/linux-x64/generated/desktop/build_info.h').read_text(encoding='utf-8')
+            linux_version=re.search(r'^#define APP_VERSION "([^"]+)"',build_info,re.M).group(1)
+            build_year=re.search(r'^#define APP_BUILD_YEAR "(\d{4})"',build_info,re.M).group(1)
+            linux_readme=work/'README.txt'
+            template=(ROOT/'docs/LINUX_README.txt').read_text(encoding='utf-8')
+            linux_readme.write_text(template.replace('@APP_VERSION@',linux_version).replace('@APP_BUILD_YEAR@',build_year),encoding='utf-8',newline='\n')
+            zip_path=ROOT/'dist'/f'look@lan-ng-linux-x64-{linux_version}.zip';write_zip(zip_path,[('Look@LAN-ng',linux_exe,0o100755),('LookLAN.sh',launch,0o100755),('README.txt',linux_readme,0o100644)])
             if not args.development:
                 with zipfile.ZipFile(zip_path) as z:
                     assert hashlib.sha256(z.read('Look@LAN-ng')).hexdigest()==digest(linux_exe);assert z.getinfo('Look@LAN-ng').external_attr>>16&0o111

@@ -1,7 +1,8 @@
-param([Parameter(Mandatory)][string]$Version,[Parameter(Mandatory)][string]$NotesFile,[Parameter(Mandatory)][string[]]$Assets,[switch]$Prerelease,[switch]$AddAssetsToPublishedRelease)
+param([Parameter(Mandatory)][string]$Version,[Parameter(Mandatory)][string]$NotesFile,[Parameter(Mandatory)][string[]]$Assets,[switch]$Prerelease,[switch]$AddAssetsToPublishedRelease,[switch]$AllowBuildOnlyArm64)
 $ErrorActionPreference='Stop'
 if($Version -notmatch '^\d+\.\d+\.\d+([-.][A-Za-z0-9.]+)?$'){throw 'Invalid release version'}
 $repository='nr084/Look-LAN-ng';$tag='v'+$Version
+$notes=Get-Content -LiteralPath $NotesFile -Raw -Encoding utf8
 $files=@($Assets | ForEach-Object {Get-Item -LiteralPath $_});if(!$files.Count){throw 'No release assets'}
 $developmentPath=Join-Path $PSScriptRoot '../dist/development-artifacts.json'
 if(Test-Path -LiteralPath $developmentPath){
@@ -30,12 +31,15 @@ foreach($file in $files){
         $info=Get-Content -LiteralPath $infoPath -Raw|ConvertFrom-Json
         if($info.version -ne $Version -or $info.integrity -ne 'passed'){throw 'Windows package version/integrity mismatch'}
         foreach($smoke in $info.packed_smokes.PSObject.Properties){if($smoke.Value -notin @('passed','skipped_no_ipv4')){throw 'Pending/failed Windows packed smoke'}}
-        if($architecture -eq 'arm64' -and ($info.native_validation.architecture -ne 'ARM64' -or $info.native_validation.exe_sha256 -ne $info.exe_sha256)){throw 'Matching native ARM64 evidence required'}
+        if($architecture -eq 'arm64' -and ($info.native_validation.architecture -ne 'ARM64' -or $info.native_validation.exe_sha256 -ne $info.exe_sha256)){
+            if(!$AllowBuildOnlyArm64 -or $info.native_validation.status -ne 'not_run' -or $notes -notmatch 'ARM64[^\r\n]*native runtime not tested'){
+                throw 'Matching native ARM64 evidence or an explicit, disclosed build-only publication is required'
+            }
+        }
         $archive=[IO.Compression.ZipFile]::OpenRead($file.FullName)
-        try{if($archive.Entries.Count-ne1 -or $archive.Entries[0].FullName-ne'Look@LAN-ng.exe'){throw 'Windows ZIP must contain one EXE'};$stream=$archive.Entries[0].Open();try{$hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant()}finally{$stream.Dispose()};if($hash-ne$info.exe_sha256){throw 'Windows ZIP does not match tested packed EXE'}}finally{$archive.Dispose()}
+        try{if($archive.Entries.Count-ne1 -or $archive.Entries[0].FullName-ne"Look@LAN-ng-$architecture.exe"){throw 'Windows ZIP must contain the architecture-specific EXE'};$stream=$archive.Entries[0].Open();try{$hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant()}finally{$stream.Dispose()};if($hash-ne$info.exe_sha256){throw 'Windows ZIP does not match tested packed EXE'}}finally{$archive.Dispose()}
     }
 }
-$notes=Get-Content -LiteralPath $NotesFile -Raw -Encoding utf8
 $commit=(git rev-parse HEAD).Trim();if($LASTEXITCODE){throw 'Not in source repository'}
 $env:GCM_INTERACTIVE='never';$env:GIT_TERMINAL_PROMPT='0'
 $lines="protocol=https`nhost=github.com`n`n" | git credential fill 2>$null

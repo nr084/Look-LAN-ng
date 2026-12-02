@@ -23,7 +23,7 @@ stable UPX, но целостность и запуск этих packed binaries
 Профили сохраняют диапазоны, интерфейс, порты, таймауты и интервал.
 Экспорт CSV/TXT/HTML выполняется в фоне. История и заметки устройств —
 текущей сессии. mDNS, активный IPv6 и история на диске не входят в v1.00.
-© nr084; год сборки указан в «О программе» и свойствах приложения.
+© nr084, @APP_BUILD_YEAR@
 
 English
 Required specification features are implemented for Windows x86/x64/ARM64,
@@ -45,4 +45,4 @@ monitoring, scoped session details, profiles and CSV/TXT/HTML export are
 included. System/Russian/English language choice is saved; Russian system
 locale defaults to Russian, all other locales to English. Cached neighbors
 alone are unconfirmed. mDNS, active IPv6 and disk history remain future scope.
-© nr084; the generated build year is shown in About and application metadata.
+© nr084, @APP_BUILD_YEAR@

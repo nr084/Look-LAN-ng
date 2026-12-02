@@ -1,8 +1,8 @@
 {
   "source": "https://standards-oui.ieee.org/oui/oui.csv",
-  "retrieved_utc": "2026-10-30T13:58:03.248058+00:00",
-  "source_sha256": "6ef6e160740fda9ba94be57484d7a333eb091543c809437b443db1915d2fed93",
-  "binary_sha256": "1bba0ae02f0e2d2e783c9a253a7ffab8f795fe1f2c6d91533d12c3499b432a5c",
-  "prefixes": 40421,
-  "binary_bytes": 790792
+  "retrieved_utc": "2026-12-02T07:55:32.082372+00:00",
+  "source_sha256": "426779cb809ddfd7bbec5de7321f6cb4dff20428b9e6175dda4f2e607c23c491",
+  "binary_sha256": "8b5455a0898d535ab5a1139ec28e891652b898e32ae4ea72f9090820edfe1875",
+  "prefixes": 40602,
+  "binary_bytes": 792968
 }

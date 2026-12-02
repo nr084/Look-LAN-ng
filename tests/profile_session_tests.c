@@ -22,6 +22,12 @@ int main(void){
     CHECK(desktop_profile_save(a,"Office.lanprofile") && idle(a));CHECK(a->persistent && access(a->settings,F_OK)==0);
     char profile[4096],history[4096],settings[4096],directory[4096];snprintf(profile,sizeof(profile),"%s",a->profile_path);snprintf(history,sizeof(history),"%s",a->history_path);snprintf(settings,sizeof(settings),"%s",a->settings);snprintf(directory,sizeof(directory),"%s",a->profiles_directory);
     CHECK(history_store_exists(history));uint64_t first=a->hosts[0].first_seen,sequence=a->monitor.sequence;CHECK(first && sequence);
+    char occupied[4096];int size=snprintf(occupied,sizeof(occupied),"%s/Other.lanprofile.lanhistory",directory);
+    CHECK(size>0 && (size_t)size<sizeof(occupied));
+    FILE *fixture=fopen(occupied,"wb");CHECK(fixture);CHECK(fputs("unrelated history",fixture)>=0);CHECK(fclose(fixture)==0);
+    CHECK(!desktop_profile_save(a,"Other.lanprofile"));
+    fixture=fopen(occupied,"rb");CHECK(fixture);char marker[32];CHECK(fgets(marker,sizeof(marker),fixture));CHECK(fclose(fixture)==0);
+    CHECK(!strcmp(marker,"unrelated history"));CHECK(unlink(occupied)==0);
     CHECK(close_app(a));free(a);a=calloc(1,sizeof(*a));CHECK(a && desktop_init(a,"en"));paths(a,base);CHECK(desktop_reload_profiles(a) && idle(a));
 
 #ifdef __APPLE__

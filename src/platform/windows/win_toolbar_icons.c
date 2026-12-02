@@ -4,7 +4,7 @@ static void line(HDC dc, int x1, int y1, int x2, int y2) {
     MoveToEx(dc,x1,y1,NULL); LineTo(dc,x2,y2);
 }
 void win_toolbar_icon(HDC target, int x, int y, int size, unsigned icon, bool enabled, COLORREF background) {
-    if (size <= 0 || icon > 5) return;
+    if (size <= 0 || icon > 6) return;
     HDC dc = CreateCompatibleDC(target);
     HBITMAP bitmap = CreateCompatibleBitmap(target,size*4,size*4);
     if (!dc || !bitmap) { if (dc) DeleteDC(dc); if (bitmap) DeleteObject(bitmap); return; }
@@ -36,6 +36,9 @@ void win_toolbar_icon(HDC target, int x, int y, int size, unsigned icon, bool en
     case 5: /* Export: downward arrow into a document tray. */
         line(dc,4,14,4,21); line(dc,4,21,20,21); line(dc,20,21,20,14);
         SelectObject(dc,colored); line(dc,12,3,12,16); line(dc,7,11,12,16); line(dc,12,16,17,11); break;
+    case 6: /* Notification area: a window moving toward the taskbar. */
+        RoundRect(dc,2,4,16,15,3,3); line(dc,3,8,15,8);
+        SelectObject(dc,colored); line(dc,11,11,20,20); line(dc,15,20,20,20); line(dc,20,20,20,15); break;
     }
     SelectObject(dc,old_pen); SelectObject(dc,old_brush);
     DeleteObject(outline); DeleteObject(colored); DeleteObject(fill);
