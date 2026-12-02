@@ -74,16 +74,31 @@ def prepare_mac():
     if sys.platform!='darwin':raise RuntimeError('Native macOS preflight runs only on Mac')
     release=latest('llvm/llvm-project');version=release['tag_name'].removeprefix('llvmorg-')
     if not re.fullmatch(r'\d+\.\d+\.\d+',version):raise RuntimeError('Stable LLVM required')
-    if not shutil.which('brew'):raise RuntimeError('Homebrew LLVM is required for latest-stable native builds; install Homebrew on the Mac build host')
-    subprocess.run(['brew','update'],check=True)
-    formula=json.loads(subprocess.check_output(['brew','info','--json=v2','llvm'],text=True))['formulae'][0]
-    if formula['versions']['stable']!=version:raise RuntimeError('Homebrew has not published the latest official stable LLVM yet; build stopped')
-    if not formula['installed']:subprocess.run(['brew','install','llvm'],check=True)
-    elif all(item['version']!=version for item in formula['installed']):subprocess.run(['brew','upgrade','llvm'],check=True)
-    compiler=Path(subprocess.check_output(['brew','--prefix','llvm'],text=True).strip())/'bin/clang'
+    local = os.environ.get('LOOKLAN_MAC_LLVM_RECEIPT')
+    if local:
+        receipt = json.loads(Path(local).read_text())
+        asset_name = f'llvm-project-{version}.src.tar.xz'
+        asset = next((entry for entry in release['assets'] if entry['name'] == asset_name), None)
+        if not asset or receipt['source_digest'] != asset['digest']:
+            raise RuntimeError('Local compiler source must match the latest official LLVM archive')
+        compiler = Path(receipt['compiler']).resolve(strict=True)
+        if hashlib.sha256(compiler.read_bytes()).hexdigest() != receipt['compiler_sha256']:
+            raise RuntimeError('Local compiler SHA-256 mismatch')
+        compiler_source = asset['browser_download_url']
+    else:
+        if not shutil.which('brew'):
+            raise RuntimeError('Homebrew LLVM or a verified local LLVM build is required')
+        subprocess.run(['brew','update'],check=True)
+        formula=json.loads(subprocess.check_output(['brew','info','--json=v2','llvm'],text=True))['formulae'][0]
+        if formula['versions']['stable']!=version:
+            raise RuntimeError(f'Homebrew LLVM {formula["versions"]["stable"]} lags official stable {version}; build stopped')
+        if not formula['installed']:subprocess.run(['brew','install','llvm'],check=True)
+        elif all(item['version']!=version for item in formula['installed']):subprocess.run(['brew','upgrade','llvm'],check=True)
+        compiler=Path(subprocess.check_output(['brew','--prefix','llvm'],text=True).strip())/'bin/clang'
+        compiler_source = release['html_url']
     actual=subprocess.check_output([str(compiler),'--version'],text=True)
     if not re.search(r'clang version '+re.escape(version)+r'\b',actual):raise RuntimeError('Native compiler does not match latest LLVM stable')
-    vendor=refresh_vendor();report={'checked_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'target':'macos','compiler':str(compiler),'compiler_source':release['html_url'],'compiler_sha256':hashlib.sha256(compiler.read_bytes()).hexdigest(),'llvm_stable':version,'compiler_version':actual,'vendor':vendor}
+    vendor=refresh_vendor();report={'checked_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'target':'macos','compiler':str(compiler),'compiler_source':compiler_source,'compiler_sha256':hashlib.sha256(compiler.read_bytes()).hexdigest(),'llvm_stable':version,'compiler_version':actual,'vendor':vendor}
     path=ROOT/'build/validation/build-preflight-macos.json';path.parent.mkdir(parents=True,exist_ok=True);path.write_text(json.dumps(report,indent=2)+'\n')
     print('PASS: native latest stable compiler and fresh IEEE database');return compiler
 if __name__=='__main__':

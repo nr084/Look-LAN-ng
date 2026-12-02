@@ -76,11 +76,14 @@ static void pause_ms(unsigned ms) { struct timespec t={ms/1000,(long)(ms%1000)*1
 size_t posix_interfaces(posix_interface_t *out,size_t capacity) {
     struct ifaddrs *list=NULL; if(getifaddrs(&list)) return 0; size_t count=0;
     for(struct ifaddrs *it=list;it && count<capacity;it=it->ifa_next) {
-        if(!it->ifa_addr || it->ifa_addr->sa_family!=AF_INET || !(it->ifa_flags&IFF_UP) || (it->ifa_flags&IFF_LOOPBACK) || !it->ifa_netmask) continue;
+        if(!it->ifa_addr || it->ifa_addr->sa_family!=AF_INET || !(it->ifa_flags&IFF_UP) || !it->ifa_netmask) continue;
+#ifndef __APPLE__
+        if(it->ifa_flags&IFF_LOOPBACK)continue;
+#endif
         posix_interface_t *nic=&out[count++]; memset(nic,0,sizeof(*nic));
         snprintf(nic->name,sizeof(nic->name),"%s",it->ifa_name); nic->index=if_nametoindex(it->ifa_name);
         nic->ip=ntohl(((struct sockaddr_in *)it->ifa_addr)->sin_addr.s_addr);
-        nic->automatic=(it->ifa_flags&IFF_RUNNING) && !(it->ifa_flags&IFF_POINTOPOINT) && (nic->ip>>16)!=0xa9fe;const char *manual[]={"tun","tap","utun","vmnet","vbox","virbr","docker","veth","br-","wg","bridge","vlan","feth","gif","stf"};for(size_t k=0;k<sizeof(manual)/sizeof(*manual);++k)if(!strncmp(nic->name,manual[k],strlen(manual[k])))nic->automatic=false;
+        nic->automatic=(it->ifa_flags&IFF_RUNNING) && !(it->ifa_flags&(IFF_POINTOPOINT|IFF_LOOPBACK)) && (nic->ip>>16)!=0xa9fe;const char *manual[]={"tun","tap","utun","vmnet","vbox","virbr","docker","veth","br-","wg","bridge","vlan","feth","gif","stf"};for(size_t k=0;k<sizeof(manual)/sizeof(*manual);++k)if(!strncmp(nic->name,manual[k],strlen(manual[k])))nic->automatic=false;
 #ifdef __linux__
         char hardware[256];snprintf(hardware,sizeof(hardware),"/sys/class/net/%s/device",nic->name);if(access(hardware,F_OK))nic->automatic=false;
 #endif

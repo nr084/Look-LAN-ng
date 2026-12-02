@@ -69,6 +69,10 @@ def main():
     notes=args.notes.read_text()
     if existing and not existing['draft']:
         previous=existing.get('body') or ''
+        # These sentences in the Windows/Linux v1.5.0 notes are superseded
+        # by the validated Mac notes. Keep the platform results and hashes.
+        previous=previous.replace(' DMG для macOS будет добавлен после нативной проверки.', '')
+        previous=previous.replace(' A macOS DMG will be added after native validation.', '')
         block='<!-- macos-release -->\n'+notes+'\n<!-- /macos-release -->'
         notes=re.sub(r'<!-- macos-release -->.*?<!-- /macos-release -->',lambda _:block,previous,flags=re.S) if '<!-- macos-release -->' in previous else previous+'\n\n'+block
     if not existing:
@@ -95,8 +99,10 @@ def main():
     # Include the tag explicitly when finalizing a draft; preserve its identity.
     with tempfile.TemporaryDirectory(prefix='looklan-publish-') as temp:
         payload = Path(temp) / 'release.json'
-        payload.write_text(json.dumps({'tag_name': tag, 'draft': False, 'prerelease': False,
-                                       'make_latest': 'true', 'body': notes}))
+        fields = {'body': notes}
+        if not args.add_assets_to_published_release:
+            fields.update(tag_name=tag, draft=False, prerelease=False, make_latest='true')
+        payload.write_text(json.dumps(fields))
         run('gh', 'api', '--method', 'PATCH', f'repos/{REPOSITORY}/releases/{release["id"]}',
             '--input', payload)
     final = release_by_tag(tag)
