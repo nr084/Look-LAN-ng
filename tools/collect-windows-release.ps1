@@ -17,6 +17,11 @@ foreach($architecture in @('x86','x64','arm64')) {
     $checksums+=('- `'+[IO.Path]::GetFileName($zip)+'`: `'+(Get-FileHash $zip).Hash+'`')
     Write-Output $zip
 }
-$notes=Get-Content (Join-Path $projectRoot 'docs/RELEASE_NOTES.md') -Raw
+$notesPath=Join-Path $projectRoot 'docs/RELEASE_NOTES.md'
+if(Test-Path -LiteralPath $notesPath -PathType Leaf){
+    $notes=Get-Content -LiteralPath $notesPath -Raw
+}else{
+    $notes="# Look@LAN-ng $version"
+}
 $notes+="`n`n## SHA-256`n`n"+($checksums -join "`n")+"`n"
 Set-Content (Join-Path $outputRoot 'release-notes.md') $notes -Encoding utf8
