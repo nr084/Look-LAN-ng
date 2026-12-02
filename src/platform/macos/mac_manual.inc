@@ -57,11 +57,13 @@
     self.manualCount.stringValue=valid ? [NSString stringWithFormat:@"%@: %llu",
         [self tr:"Targets" ru:"Целей"],(unsigned long long)((uint64_t)range.last-range.first+1)] :
         [self tr:"Enter a valid IPv4 range or CIDR (up to 65,536 hosts, no multicast)." ru:"Укажите IPv4-диапазон или CIDR (до 65 536 узлов, без multicast)."];
+    self.manualSubmit.enabled=valid;
     self.manualCount.textColor=valid ? NSColor.secondaryLabelColor:NSColor.systemRedColor;
 }
 
 - (void)manualModeChanged:(id)sender {
     (void)sender;[self updateManualFields:nil];
+    [self.manualMode.window makeFirstResponder:self.manualMode.selectedSegment==1 ? self.manualCIDR:self.manualStart];
 }
 
 - (NSString *)networkCommand:(NSString *)executable arguments:(NSArray<NSString *> *)arguments {
@@ -132,7 +134,7 @@
 - (void)manualRange:(id)sender {
     (void)sender;
     NSAlert *alert=[NSAlert new];alert.messageText=[self tr:"Scan IP range" ru:"Сканировать диапазон"];
-    [alert addButtonWithTitle:[self tr:"Scan" ru:"Сканировать"]];[alert addButtonWithTitle:[self tr:"Cancel" ru:"Отмена"]];
+    self.manualSubmit=[alert addButtonWithTitle:[self tr:"Scan" ru:"Сканировать"]];[alert addButtonWithTitle:[self tr:"Cancel" ru:"Отмена"]];
     self.manualMode=[NSSegmentedControl segmentedControlWithLabels:@[[self tr:"From / To" ru:"От / До"],[self tr:"Subnet (CIDR)" ru:"Подсеть (CIDR)"]] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(manualModeChanged:)];
     self.manualMode.selectedSegment=0;self.manualEndEdited=NO;
     self.manualStart=[[NSTextField alloc] initWithFrame:NSMakeRect(0,0,390,24)];
@@ -144,13 +146,11 @@
     NSPopUpButton *routes=[[NSPopUpButton alloc] initWithFrame:self.manualStart.frame pullsDown:NO];
     [routes addItemWithTitle:[self tr:"Automatically (macOS route)" ru:"Автоматически (по маршруту macOS)"]];
     for(size_t i=0;i<primary.interface_count;++i)[routes addItemWithTitle:text(primary.interfaces[i].name)];
-    alert.accessoryView=[NSGridView gridViewWithViews:@[
-        @[[NSTextField labelWithString:[self tr:"Mode" ru:"Режим"]],self.manualMode],
-        @[[NSTextField labelWithString:[self tr:"From" ru:"От"]],self.manualStart],
-        @[[NSTextField labelWithString:[self tr:"To" ru:"До"]],self.manualEnd],
-        @[[NSTextField labelWithString:@"CIDR"],self.manualCIDR],
-        @[[NSTextField labelWithString:[self tr:"Interface" ru:"Интерфейс"]],routes],
-        @[[NSView new],self.manualCount]]];
+    alert.accessoryView=[self alertFormWithLabels:@[[self tr:"Mode" ru:"Режим"],
+        [self tr:"From" ru:"От"],[self tr:"To" ru:"До"],@"CIDR",
+        [self tr:"Interface" ru:"Интерфейс"],@""]
+        controls:@[self.manualMode,self.manualStart,self.manualEnd,self.manualCIDR,routes,self.manualCount]
+        width:500 labelWidth:112];
     alert.window.initialFirstResponder=self.manualStart;
     ipv4_range_t range;[self updateManualFields:nil];
     while([alert runModal]==NSAlertFirstButtonReturn && !self.terminating){
@@ -167,7 +167,7 @@
         }
         [self startManual:target range:&range selectedRoute:route];break;
     }
-    self.manualMode=nil;self.manualStart=nil;self.manualEnd=nil;self.manualCIDR=nil;self.manualCount=nil;
+    self.manualMode=nil;self.manualStart=nil;self.manualEnd=nil;self.manualCIDR=nil;self.manualCount=nil;self.manualSubmit=nil;
 }
 
 - (void)single:(id)sender {

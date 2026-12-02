@@ -15,6 +15,7 @@ static NSString *text(const char *s){return [NSString stringWithUTF8String:s] ?:
 @property NSMutableDictionary<NSString *, NSString *> *areaFilters;
 @property NSString *activeArea;
 @property NSTextField *manualStart, *manualEnd, *manualCIDR, *manualCount;
+@property NSButton *manualSubmit;
 @property NSSegmentedControl *manualMode;
 @property BOOL manualEndEdited;
 @property NSString *defaultPorts;
@@ -275,6 +276,28 @@ if(item.action==@selector(editProfile:) && self.activeArea)return NO;
 }
 - (void)language:(NSMenuItem *)sender{desktop_language(&primary,(unsigned)sender.tag,self.systemLanguage.UTF8String);for(NSValue *entry in self.manualAreas.allValues)desktop_language(entry.pointerValue,primary.language,self.systemLanguage.UTF8String);[self localize];}
 - (void)filter:(id)sender{(void)sender;[self refreshRows];}
+// NSAlert sizes its accessory from its frame. Give each control its own
+// row without depending on the alert to resolve a grid's intrinsic size.
+- (NSView *)alertFormWithLabels:(NSArray<NSString *> *)labels
+                      controls:(NSArray<NSView *> *)controls
+                         width:(CGFloat)width labelWidth:(CGFloat)labelWidth {
+    const CGFloat rowHeight=34, controlHeight=26;
+    NSView *form=[[NSView alloc] initWithFrame:NSMakeRect(0,0,width,rowHeight*controls.count)];
+    for(NSUInteger i=0;i<controls.count;++i){
+        CGFloat y=rowHeight*(controls.count-i-1)+4;
+        if(labels[i].length){
+            NSTextField *label=[NSTextField labelWithString:labels[i]];
+            label.frame=NSMakeRect(0,y+1,labelWidth-12,controlHeight-2);
+            [form addSubview:label];
+        }
+        NSView *control=controls[i];
+        CGFloat x=labels[i].length ? labelWidth:0;
+        control.frame=NSMakeRect(x,y,width-x,controlHeight);
+        [form addSubview:control];
+    }
+    return form;
+}
+
 - (void)controlTextDidChange:(NSNotification *)notification{if(notification.object==self.filter)[self refreshRows];else [self updateManualFields:notification.object];}
 - (void)message:(NSString *)message{if(app.closing)return;app.error[0]=0;NSAlert *alert=[NSAlert new];alert.messageText=@"Look@LAN-ng";alert.informativeText=message;[alert addButtonWithTitle:[self tr:"Close" ru:"Закрыть"]];[alert runModal];}
 - (void)scan:(id)sender{(void)sender;if(app.closing || app.scanning || app.monitoring || app.tools || app.io)return;if(desktop_scope_size(&app,self.range.stringValue.UTF8String)>4096){NSAlert *alert=[NSAlert new];alert.messageText=[self tr:"Scan more than 4096 addresses?" ru:"Сканировать более 4096 адресов?"];[alert addButtonWithTitle:[self tr:"Scan" ru:"Сканировать"]];[alert addButtonWithTitle:[self tr:"Cancel" ru:"Отмена"]];if([alert runModal]!=NSAlertFirstButtonReturn || app.closing)return;}if(!desktop_start(&app,self.activeArea ? NULL:self.range.stringValue.UTF8String))[self message:text(app.error)];else [self clearAreaPortChecks];}
@@ -385,8 +408,9 @@ if(item.action==@selector(editProfile:) && self.activeArea)return NO;
 - (void)editProfile:(id)sender{
     (void)sender;if(app.closing || app.scanning || app.monitoring || app.tools || app.io)return;NSAlert *alert=[NSAlert new];alert.messageText=[self tr:"Profile" ru:"Профиль"];[alert addButtonWithTitle:[self tr:"Apply" ru:"Применить"]];[alert addButtonWithTitle:[self tr:"Cancel" ru:"Отмена"]];char ranges[4096],ports[PROFILE_PORT_TEXT_CAPACITY];profile_ranges_text(&app.profile,ranges,sizeof(ranges));profile_ports_text(&app.profile,ports,sizeof(ports));
     NSArray *names=@[[self tr:"Name" ru:"Название"],[self tr:"IPv4 ranges (;)" ru:"Диапазоны IPv4 (;)"],[self tr:"TCP ports" ru:"TCP-порты"],[self tr:"ICMP timeout (ms)" ru:"Таймаут ICMP (мс)"],[self tr:"TCP timeout (ms)" ru:"Таймаут TCP (мс)"],[self tr:"Workers (8–256)" ru:"Потоки (8–256)"],[self tr:"Interval (seconds)" ru:"Интервал (секунды)"],[self tr:"Notes" ru:"Заметки"]];
-    NSArray *values=@[text(app.profile.name),[text(ranges) stringByReplacingOccurrencesOfString:@"\r\n" withString:@";"],text(ports),@(app.profile.icmp_timeout_ms).stringValue,@(app.profile.tcp_timeout_ms).stringValue,@(app.profile.concurrency).stringValue,@(app.profile.monitor_interval_sec).stringValue,text(app.profile.notes)];NSMutableArray *rows=[NSMutableArray new],*fields=[NSMutableArray new];
-    for(NSUInteger i=0;i<names.count;++i){NSTextField *field=[[NSTextField alloc]initWithFrame:NSMakeRect(0,0,420,24)];field.stringValue=values[i];[fields addObject:field];[rows addObject:@[[NSTextField labelWithString:names[i]],field]];}NSGridView *grid=[NSGridView gridViewWithViews:rows];grid.frame=NSMakeRect(0,0,650,260);grid.rowSpacing=8;alert.accessoryView=grid;
+    NSArray *values=@[text(app.profile.name),[text(ranges) stringByReplacingOccurrencesOfString:@"\r\n" withString:@";"],text(ports),@(app.profile.icmp_timeout_ms).stringValue,@(app.profile.tcp_timeout_ms).stringValue,@(app.profile.concurrency).stringValue,@(app.profile.monitor_interval_sec).stringValue,text(app.profile.notes)];NSMutableArray *fields=[NSMutableArray new];
+    for(NSUInteger i=0;i<names.count;++i){NSTextField *field=[NSTextField new];field.stringValue=values[i];[fields addObject:field];}
+    alert.accessoryView=[self alertFormWithLabels:names controls:fields width:560 labelWidth:170];
     while(!app.closing && [alert runModal]==NSAlertFirstButtonReturn && !app.closing){unsigned numbers[4];BOOL valid=YES;for(unsigned i=0;i<4;++i){const char *s=((NSTextField *)fields[i+3]).stringValue.UTF8String;char *end;unsigned long n=strtoul(s,&end,10);if(!*s || *end || n>5000)valid=NO;numbers[i]=(unsigned)n;}
         if(valid && desktop_profile_configure(&app,((NSTextField *)fields[0]).stringValue.UTF8String,((NSTextField *)fields[1]).stringValue.UTF8String,((NSTextField *)fields[2]).stringValue.UTF8String,numbers[0],numbers[1],numbers[2],numbers[3],((NSTextField *)fields[7]).stringValue.UTF8String)){[self populateInterfaces];[self refreshRows];break;}[self message:valid ? text(app.error) : [self tr:"Invalid number" ru:"Некорректное число"]];}
 }

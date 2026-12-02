@@ -1,6 +1,6 @@
 {
   "source": "https://standards-oui.ieee.org/oui/oui.csv",
-  "retrieved_utc": "2026-12-02T08:28:08.028408+00:00",
+  "retrieved_utc": "2026-12-02T08:57:18.629867+00:00",
   "source_sha256": "426779cb809ddfd7bbec5de7321f6cb4dff20428b9e6175dda4f2e607c23c491",
   "binary_sha256": "8b5455a0898d535ab5a1139ec28e891652b898e32ae4ea72f9090820edfe1875",
   "prefixes": 40602,
